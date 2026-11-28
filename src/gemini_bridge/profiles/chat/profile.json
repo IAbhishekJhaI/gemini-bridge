@@ -1,0 +1,5 @@
+{
+  "kind": "ask",
+  "description": "Free-form reply in Markdown, no schema. Good for brainstorming and quick questions.",
+  "schema": null
+}

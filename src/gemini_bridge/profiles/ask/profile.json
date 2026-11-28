@@ -1,0 +1,5 @@
+{
+  "kind": "ask",
+  "description": "General second opinion: any question, optional files as context. Structured answer with key points, risks and open questions.",
+  "schema": "schema.json"
+}

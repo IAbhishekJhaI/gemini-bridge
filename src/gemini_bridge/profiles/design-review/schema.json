@@ -1,0 +1,24 @@
+{
+  "type": "object",
+  "properties": {
+    "recommendation": {"type": "string"},
+    "reasoning": {"type": "string"},
+    "alternatives": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "option": {"type": "string"},
+          "pros": {"type": "string"},
+          "cons": {"type": "string"}
+        },
+        "required": ["option", "pros", "cons"],
+        "additionalProperties": false
+      }
+    },
+    "risks": {"type": "array", "items": {"type": "string"}},
+    "open_questions": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["recommendation", "reasoning", "alternatives", "risks", "open_questions"],
+  "additionalProperties": false
+}

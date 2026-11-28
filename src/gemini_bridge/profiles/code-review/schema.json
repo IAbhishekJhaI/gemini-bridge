@@ -1,0 +1,27 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["approve", "request_changes", "comment"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "file": {"type": "string"},
+          "line": {"type": "integer"},
+          "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+          "category": {"type": "string", "enum": ["bug", "security", "performance", "concurrency", "error_handling", "data_loss", "api_contract", "testing", "maintainability", "other"]},
+          "issue": {"type": "string"},
+          "suggestion": {"type": "string"}
+        },
+        "required": ["file", "line", "severity", "category", "issue", "suggestion"],
+        "additionalProperties": false
+      }
+    },
+    "notes": {"type": "array", "items": {"type": "string"}},
+    "confidence_gaps": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["verdict", "summary", "findings", "notes", "confidence_gaps"],
+  "additionalProperties": false
+}

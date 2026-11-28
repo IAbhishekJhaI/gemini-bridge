@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-bridge"
+version = "0.1.0"
+description = "Read-only second opinions from Gemini for Claude Code (or any MCP client), via the Antigravity CLI."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.20",
+    "jsonschema>=4.18",
+]
+keywords = ["mcp", "claude-code", "gemini", "antigravity", "code-review", "second-opinion"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+[project.scripts]
+gemini-bridge = "gemini_bridge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gemini_bridge = ["profiles/*/*"]

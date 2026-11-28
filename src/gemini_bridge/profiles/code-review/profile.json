@@ -1,0 +1,5 @@
+{
+  "kind": "review",
+  "description": "Code review of a git diff (working tree or commit range): verdict, findings with file and line, notes.",
+  "schema": "schema.json"
+}

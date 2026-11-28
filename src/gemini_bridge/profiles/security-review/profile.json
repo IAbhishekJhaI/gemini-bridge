@@ -1,0 +1,5 @@
+{
+  "kind": "review",
+  "description": "Security-focused review of a git diff: injection, authz, secrets, unsafe input handling, crypto and dependency risks.",
+  "schema": "schema.json"
+}
