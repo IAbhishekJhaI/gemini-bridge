@@ -38,6 +38,48 @@ ADVISOR_DEFAULTS = {
     "sandbox_flag": True,
 }
 
+AGENT_DEFAULTS = {
+    "enabled": False,                 # agent tools exist only when the USER config turns them on
+    "transport": "acp",               # acp (live per-tool permission) | print (agy rules only)
+    "command": ["agy"],
+    "model": "gemini-4-neon-high",
+    "effort": "high",
+    "max_sessions": 2,
+    "session_timeout_s": 3600,
+    "turn_timeout_s": 900,
+    "wait_cap_s": 120,
+    "sandbox_flag": True,
+    "env_passthrough": [],
+    "copy_from_home": [],
+    # argv patterns, token by token; a trailing "*" token matches any remaining arguments.
+    # Whatever the pattern, path-like arguments must resolve inside the worktree (agent/policy.py).
+    "allow_commands": [
+        "npm run *", "npm test", "npm test *", "npx vitest *", "npx tsc *", "npx eslint *",
+        "npx prettier *", "npx playwright test *", "pnpm run *", "pnpm test", "pnpm test *",
+        "yarn run *", "yarn test", "yarn test *", "pytest", "pytest *", "python -m pytest *",
+        "git status", "git status *", "git diff", "git diff *", "git log", "git log *",
+        "git show *", "git add *", "git ls-files", "git ls-files *", "git grep *",
+        "ls", "ls *", "dir", "dir *", "Get-ChildItem", "Get-ChildItem *", "Get-Content *", "cat *",
+        "type *", "rg *", "node --check *", "node --version", "npm --version",
+    ],
+    "deny_commands": [
+        "git push", "git push *", "git remote *", "git config *", "git worktree *",
+        "git checkout *", "git switch *", "git reset *", "git rebase *", "git merge *",
+        "npm install *", "npm install", "npm ci", "npm ci *", "npm publish *",
+    ],
+    "allow_hosts": ["localhost", "127.0.0.1", "[::1]"],
+    "link_dirs": ["node_modules"],    # shared from the main workspace into worktrees
+    "mcp_servers": [],                # ACP mcpServers entries the bridge passes to every session
+    "browser": True,                  # allow agy's browser agent (navigation limited to allow_hosts)
+    "browser_executable": None,       # Chrome path; None = auto-detect
+    "browser_headless": True,
+    "allow_web_search": False,
+    "allow_subagents": False,
+    "idle_timeout_s": 900,            # worker exits after this long idle; agent_send resumes it
+    "strict": True,                   # cancel a session when a tool ran without a permission check
+    "serve_ready_timeout_s": 90,
+}
+
 DEFAULTS = {
     "default_advisor": "gemini",
     "advisors": {"gemini": {}},
@@ -58,6 +100,7 @@ DEFAULTS = {
     "flag_tools": ["search_web"],
     "log_outputs": True,
     "state_dir": None,
+    "agent": {},
 }
 
 # Keys a project file may set. Lists are appended (can only add restrictions).
@@ -103,6 +146,7 @@ class Config:
     workspace: Path
     sources: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    config_file: str | None = None       # the user config file that was read, if any
 
     def advisor(self, name: str | None = None) -> tuple[str, dict]:
         name = name or self.raw["default_advisor"]
@@ -136,6 +180,10 @@ def _merge_user(base: dict, user: dict) -> dict:
             if not isinstance(v, dict) or not v:
                 raise BridgeError("'advisors' must be a non-empty object")
             out["advisors"] = v            # replaces the built-in set
+        elif k == "agent":
+            if not isinstance(v, dict):
+                raise BridgeError("'agent' must be an object")
+            out["agent"] = {**out.get("agent", {}), **v}
         elif k in ("deny_paths", "flag_tools", "extra_deny") and not isinstance(v, list):
             raise BridgeError(f"{k!r} must be a list")
         else:
@@ -173,6 +221,22 @@ def _finish(raw: dict) -> dict:
     for k in ("max_rounds", "max_context_bytes", "max_prompt_bytes", "retries"):
         raw[k] = int(raw[k])
     raw["lock_timeout_s"] = float(raw["lock_timeout_s"])
+    ag = {**AGENT_DEFAULTS, **(raw.get("agent") or {})}
+    if isinstance(ag["command"], str):
+        ag["command"] = [ag["command"]]
+    if not ag["command"] or not all(isinstance(c, str) for c in ag["command"]):
+        raise BridgeError("agent: 'command' must be a non-empty list of strings")
+    if ag["transport"] not in ("acp", "print"):
+        raise BridgeError("agent: 'transport' must be 'acp' or 'print'")
+    for k in ("allow_commands", "deny_commands", "allow_hosts", "link_dirs", "mcp_servers",
+              "env_passthrough", "copy_from_home"):
+        if not isinstance(ag[k], list):
+            raise BridgeError(f"agent: {k!r} must be a list")
+    for k in ("max_sessions", "session_timeout_s", "turn_timeout_s", "wait_cap_s", "serve_ready_timeout_s",
+              "idle_timeout_s"):
+        ag[k] = int(ag[k])
+    ag["enabled"] = bool(ag["enabled"])
+    raw["agent"] = ag
     return raw
 
 
@@ -181,11 +245,13 @@ def load(workspace: Path | str | None = None, config_file: Path | str | None = N
     sources, warnings = ["built-in defaults"], []
     raw = copy.deepcopy(DEFAULTS)
     up = Path(config_file) if config_file else user_config_path()
+    used = None
     if up.is_file():
         raw = _merge_user(raw, _read_json(up))
         sources.append(str(up))
+        used = str(up.resolve())
     pp = ws / PROJECT_FILE
     if pp.is_file():
         raw = _merge_project(raw, _read_json(pp), warnings)
         sources.append(str(pp))
-    return Config(_finish(raw), ws, sources, warnings)
+    return Config(_finish(raw), ws, sources, warnings, used)

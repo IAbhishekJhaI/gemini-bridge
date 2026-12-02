@@ -54,3 +54,42 @@ The bridge counts any non-ERROR tool step as a containment violation, so a subag
 
 - The Gemini safety filter can block prompts that read like attack instructions. The reply then contains "blocked by Gemini's filters", which the bridge reports as `SAFETY_FILTER`.
 - Typical latency at `gemini-4-neon-high`: about 15 s for a trivial prompt, 30–60 s for a small review, and about 140 s for a 27 KB diff. Use a lower-effort advisor for quick questions.
+
+## ACP mode (`agy acp`), used by agent mode
+
+Probed on agy 1.5.20 (Windows 11) with `scripts/probe_acp.py`. Recheck after upgrades.
+
+- `agy acp` speaks Agent Client Protocol JSON-RPC on stdio. `initialize` reports `loadSession: true`,
+  image prompts, and session `resume` / `load` / `list` / `close`. `session/new` returns the model list
+  (`gemini-4-neon-{low,medium,high,xhigh}`, orchestrators, ...), modes (`default`, `accept-edits`,
+  `auto`, `plan`) and a `thought_level` config option. `session/set_model` works.
+- `--app-data-dir` must be a **relative** name ("must not be absolute"). Pointing `HOME` / `USERPROFILE`
+  / `APPDATA` / `LOCALAPPDATA` at a temp directory isolates the profile instead, and sign-in still works
+  on Windows. The profile lives under `<HOME>/.gemini/antigravity-cli/` (conversations in `brain/<id>/`).
+- Updates seen: `agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`,
+  `usage_update`, `session_info_update` (a title), `available_commands_update`, `config_option_update`.
+  Tool calls carry `kind` (`edit`, `execute`, `search`, `other`), `rawInput` with agy's own argument
+  names (`Path`, `Content`, `CommandLine`) and `locations` as `/C:/...` paths.
+- **File writes do not raise `session/request_permission`** in the default mode, even outside the
+  workspace. Only `run_command` asks (`kind: execute`, options `allow` / `deny`). So ACP permission
+  requests alone cannot keep an agent inside a folder.
+- **PreToolUse hooks cover every tool.** A `hooks.json` in `<HOME>/.gemini/config/` with
+  `"matcher": "*"` runs before each step (main agent and subagents alike) and gets
+  `{"toolCall": {"id", "name", "args"}}` on stdin. `{"decision": "deny", "reason"}` blocks the step
+  ("tool call denied by pre-tool hook: <reason>") and the model is told not to work around it. Hook ids
+  equal ACP `toolCallId`s. Hooks run through `cmd /c` on Windows, which mangles several quoted parts, so
+  the bridge uses a launcher file next to `hooks.json`. A repository's own `.agents/` folder is also a
+  customisation root (rules, skills, hooks).
+- Tool names seen: `write_file`, `edit_file`, `read_file`, `run_command`, `manage_task`, `search_web`,
+  `ask_question`, `update_steps`, `define_subagent`, `invoke_subagent`, `manage_subagents`,
+  `send_message`, `schedule`, `swarm`, `run_workflow`, `list_resources`, `read_resource`.
+- **Browser:** the CLI has no browser tool of its own. `/browser` makes the agent call
+  `invoke_subagent` with `TypeName: "browser"`. That subagent drives Chrome through a built-in DevTools
+  MCP server (`mcp_chrome_devtools_new_page`, `navigate_page`, `click`, `take_snapshot`,
+  `take_screenshot` with `filePath`, `evaluate_script`, `list_pages`, ...) and reports back with
+  `send_message`. It attaches to the Chrome whose user-data dir under `<HOME>` holds a
+  `DevToolsActivePort` file, so the bridge starts its own Chrome there (`--remote-debugging-port=0`).
+  The subagent runs asynchronously: the main turn can end ("waiting for its response") before it
+  finishes, and its result arrives on the next turn.
+- Without `--sandbox`, commands run unsandboxed (a denial reads "permission check failed for
+  unsandboxed ..."). The bridge passes `--sandbox`; `git status` still works under it.

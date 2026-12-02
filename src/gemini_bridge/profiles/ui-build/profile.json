@@ -1,0 +1,5 @@
+{
+  "kind": "agent",
+  "description": "Delegated frontend work: implement or change UI in an isolated worktree, run build/tests, report what changed and how to verify.",
+  "schema": "schema.json"
+}

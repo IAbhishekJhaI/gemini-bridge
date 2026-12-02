@@ -1,0 +1,8 @@
+{
+  "kind": "agent",
+  "description": "Delegated UI QA: open the running app in a browser, exercise the flows, take screenshots, report findings. Does not change source files.",
+  "schema": "schema.json",
+  "write_scope": "artifacts",
+  "browser": true,
+  "browser_first": true
+}

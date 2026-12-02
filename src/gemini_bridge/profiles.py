@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import re
 import secrets
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import resources
 from pathlib import Path
 
@@ -25,7 +25,9 @@ from . import BridgeError
 from .config import Config, config_dir
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-KINDS = {"ask": "{question}", "review": "{diff}"}       # kind -> placeholder it must contain
+# kind -> placeholder it must contain. "agent" profiles drive a delegated, tool-using session
+# (see agent/); they carry a prompt and a final-report schema, never permission policy.
+KINDS = {"ask": "{question}", "review": "{diff}", "agent": "{task}"}
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 
 
@@ -41,6 +43,7 @@ class Profile:
     template: str
     schema: dict | None
     source: str
+    options: dict = field(default_factory=dict)   # agent profiles: write_scope, browser (tighten only)
 
     def summary(self) -> dict:
         return {"name": self.name, "kind": self.kind, "description": self.description,
@@ -80,7 +83,14 @@ def _load_dir(name: str, d, source: str) -> Profile:
             raise ProfileError(f"profile {name!r}: bad schema {sname}: {e}") from e
         if schema.get("type") != "object":
             raise ProfileError(f"profile {name!r}: schema top level must be an object")
-    return Profile(name, kind, str(meta.get("description", "")), template, schema, source)
+    options = {}
+    if kind == "agent":
+        scope = meta.get("write_scope", "worktree")
+        if scope not in ("worktree", "artifacts"):
+            raise ProfileError(f"profile {name!r}: write_scope must be 'worktree' or 'artifacts'")
+        options = {"write_scope": scope, "browser": bool(meta.get("browser", True)),
+                   "browser_first": bool(meta.get("browser_first", False))}
+    return Profile(name, kind, str(meta.get("description", "")), template, schema, source, options)
 
 
 def load_profile(cfg: Config, name: str) -> Profile:

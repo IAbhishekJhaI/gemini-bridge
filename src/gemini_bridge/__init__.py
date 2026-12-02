@@ -1,6 +1,6 @@
 """gemini-bridge: read-only second opinions from Gemini for Claude Code and other MCP clients."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 
 class BridgeError(ValueError):

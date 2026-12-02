@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-bridge"
-version = "0.1.0"
-description = "Read-only second opinions from Gemini for Claude Code (or any MCP client), via the Antigravity CLI."
+version = "0.2.0"
+description = "Second opinions from Gemini, and delegated Antigravity agent sessions, for Claude Code (or any MCP client)."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"

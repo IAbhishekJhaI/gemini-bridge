@@ -168,6 +168,69 @@ def cmd_doctor(a, cfg) -> int:
     return EXIT_ADVISOR if bad else EXIT_OK
 
 
+def _render_event(e: dict) -> str:
+    t = e.get("type")
+    if t == "message":
+        return f"[{e['seq']}] gemini: {e.get('text', '').strip()}"
+    if t == "tool":
+        what = e.get("command") or ", ".join(e.get("paths") or []) or e.get("title", "")
+        return f"[{e['seq']}] tool {e.get('kind')}: {what} -> {e.get('status')}"
+    if t == "denied":
+        what = e.get("command") or ", ".join(e.get("paths") or []) or ""
+        return f"[{e['seq']}] DENIED {e.get('tool')} {what}: {e.get('reason')}"
+    if t == "plan":
+        return f"[{e['seq']}] plan: " + "; ".join(f"{s.get('step')} ({s.get('status')})" for s in e.get("steps", []))
+    if t == "report":
+        return f"[{e['seq']}] report:\n" + json.dumps(e.get("report"), indent=2, ensure_ascii=False)
+    rest = {k: v for k, v in e.items() if k not in ("seq", "ts", "type")}
+    return f"[{e['seq']}] {t}: {json.dumps(rest, ensure_ascii=False)}"
+
+
+def cmd_agent(a, cfg) -> int:
+    from .agent import ops
+    sub = a.agent_cmd
+    if sub == "start":
+        task = sys.stdin.read() if a.task == "-" else a.task
+        r = ops.start(cfg, task=task, profile=a.profile, base=a.base, files=a.file, url=a.url,
+                      serve=a.serve, model=a.model)
+    elif sub == "wait":
+        since = a.since
+        while True:
+            r = ops.wait(cfg, a.session_id, since=since, timeout_s=a.timeout)
+            if not getattr(a, "json", False):
+                for e in r.get("events", []):
+                    print(_render_event(e))
+            since = r.get("next_since", since)
+            if not a.follow or r.get("state") not in ("starting", "working"):
+                break
+        if not getattr(a, "json", False):
+            print(f"-- state: {r.get('state')}  next_since: {r.get('next_since')}")
+            return EXIT_OK if r.get("state") in ("idle", "starting", "working") else EXIT_ADVISOR
+    elif sub == "status":
+        r = ops.status(cfg, a.session_id)
+    elif sub == "send":
+        msg = sys.stdin.read() if a.message == "-" else a.message
+        r = ops.send(cfg, a.session_id, msg)
+    elif sub == "diff":
+        r = ops.diff(cfg, a.session_id, full=a.full)
+        if not getattr(a, "json", False) and r.get("status") == "OK":
+            print(r["stat"])
+            print(r["diff"])
+            return EXIT_OK
+    elif sub == "artifacts":
+        r = ops.artifacts(cfg, a.session_id)
+    elif sub == "apply":
+        r = ops.apply(cfg, a.session_id, three_way=a.three_way)
+    elif sub == "cancel":
+        r = ops.cancel(cfg, a.session_id)
+    elif sub == "close":
+        r = ops.close(cfg, a.session_id, keep_branch=a.keep_branch)
+    else:
+        r = ops.list_sessions(cfg, all_workspaces=a.all)
+    print(json.dumps(r, indent=2, ensure_ascii=False))
+    return EXIT_OK if r.get("status") in ("OK", "NO_CHANGES") else EXIT_ADVISOR
+
+
 def cmd_mcp(a, cfg) -> int:
     from .mcp_server import main as serve
     serve()
@@ -223,6 +286,42 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--live", action="store_true", help="make two real (short) advisor calls")
     s.add_argument("-a", "--advisor")
     s.set_defaults(fn=cmd_doctor)
+
+    s = sub.add_parser("agent", help="delegate tasks to Antigravity sessions in git worktrees")
+    asub = s.add_subparsers(dest="agent_cmd", required=True)
+    x = asub.add_parser("start", help="start a session (returns at once)")
+    x.add_argument("task", help="the task, or - to read it from stdin")
+    x.add_argument("-p", "--profile")
+    x.add_argument("--base", default="HEAD")
+    x.add_argument("-f", "--file", action="append", default=[])
+    x.add_argument("--url", help="local URL of the running app")
+    x.add_argument("--serve", help="command that starts the app in the worktree, e.g. 'npm run dev'")
+    x.add_argument("-m", "--model")
+    x = asub.add_parser("wait", help="print new events; --follow until the turn ends")
+    x.add_argument("session_id")
+    x.add_argument("--since", type=int, default=0)
+    x.add_argument("--timeout", type=float, default=None)
+    x.add_argument("--follow", action="store_true")
+    x.add_argument("--json", action="store_true")
+    for name, hlp in (("status", "session state and report"), ("artifacts", "screenshots and files"),
+                      ("cancel", "stop the current work (worktree kept)")):
+        asub.add_parser(name, help=hlp).add_argument("session_id")
+    x = asub.add_parser("send", help="send a follow-up message")
+    x.add_argument("session_id")
+    x.add_argument("message", help="the message, or - for stdin")
+    x = asub.add_parser("diff", help="the session's changes")
+    x.add_argument("session_id")
+    x.add_argument("--full", action="store_true")
+    x.add_argument("--json", action="store_true")
+    x = asub.add_parser("apply", help="apply the changes to your working tree (no commit)")
+    x.add_argument("session_id")
+    x.add_argument("--three-way", action="store_true")
+    x = asub.add_parser("close", help="end the session and remove its worktree")
+    x.add_argument("session_id")
+    x.add_argument("--keep-branch", action="store_true")
+    x = asub.add_parser("list", help="sessions for this workspace")
+    x.add_argument("--all", action="store_true")
+    s.set_defaults(fn=cmd_agent)
 
     s = sub.add_parser("mcp", help="run the MCP server on stdio")
     s.set_defaults(fn=cmd_mcp)

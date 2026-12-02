@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "properties": {
+    "summary": {"type": "string"},
+    "files_changed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "change": {"type": "string"}},
+        "required": ["path", "change"],
+        "additionalProperties": false
+      }
+    },
+    "commands_run": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {"command": {"type": "string"}, "result": {"type": "string"}},
+        "required": ["command", "result"],
+        "additionalProperties": false
+      }
+    },
+    "how_to_verify": {"type": "array", "items": {"type": "string"}},
+    "screenshots": {"type": "array", "items": {"type": "string"}},
+    "open_issues": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["summary", "files_changed", "commands_run", "how_to_verify", "screenshots", "open_issues"],
+  "additionalProperties": false
+}

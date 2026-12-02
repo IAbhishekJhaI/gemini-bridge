@@ -1,0 +1,29 @@
+{
+  "type": "object",
+  "properties": {
+    "verdict": {"type": "string", "enum": ["pass", "fail", "partial", "blocked"]},
+    "summary": {"type": "string"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "severity": {"type": "string", "enum": ["critical", "high", "medium", "low"]},
+          "title": {"type": "string"},
+          "url": {"type": "string"},
+          "steps": {"type": "array", "items": {"type": "string"}},
+          "expected": {"type": "string"},
+          "actual": {"type": "string"},
+          "screenshot": {"type": "string"}
+        },
+        "required": ["severity", "title", "url", "steps", "expected", "actual", "screenshot"],
+        "additionalProperties": false
+      }
+    },
+    "coverage": {"type": "array", "items": {"type": "string"}},
+    "screenshots": {"type": "array", "items": {"type": "string"}},
+    "blockers": {"type": "array", "items": {"type": "string"}}
+  },
+  "required": ["verdict", "summary", "findings", "coverage", "screenshots", "blockers"],
+  "additionalProperties": false
+}

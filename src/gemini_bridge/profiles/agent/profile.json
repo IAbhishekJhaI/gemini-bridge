@@ -1,0 +1,5 @@
+{
+  "kind": "agent",
+  "description": "General delegated task in an isolated worktree: do the work, run checks, report changes, commands and open issues.",
+  "schema": "schema.json"
+}
