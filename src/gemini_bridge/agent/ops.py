@@ -261,6 +261,8 @@ def send(cfg: Config, session_id: str, message: str) -> dict:
             resumed = not s.worker_alive(meta)
             if resumed and not meta.get("worktree"):
                 raise BridgeError("session has no worktree")
+            if resumed:
+                _kill_recorded(s, meta)          # what a crashed worker left behind, e.g. on the serve port
             s.post("message", text=message)
             s.update(state="working")  # so agent_wait does not return before the worker picks it up
             if resumed:
@@ -334,6 +336,25 @@ def apply(cfg: Config, session_id: str, three_way: bool = False) -> dict:
             "patch": str(s.dir / "last-apply.patch")}
 
 
+def _kill_recorded(s: Session, meta: dict) -> None:
+    """Kill every process the session's meta still names and wait until they are gone. A worker that
+    shut down properly has cleared them all."""
+    if not (meta.get("heartbeat_ts") or any(meta.get(k) for k in PID_KEYS)):
+        return
+    # after a crash the pids are old: never kill a stranger that has got one of them since
+    procs = [(int(meta[k]), meta.get(f"{k}_started")) for k in PID_KEYS if meta.get(k)]
+    killed = [p for p in procs if proc.pid_alive(*p)]
+    for pid, _ in killed:
+        try:
+            proc.kill_tree(pid)
+        except Exception:
+            pass
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 5 and any(proc.pid_alive(*p) for p in killed):
+        time.sleep(0.05)
+    s.update(heartbeat_ts=None, **dict.fromkeys(PID_KEYS))
+
+
 def _stop_worker(s: Session, kind: str, wait_s: float = 15) -> None:
     meta = s.read()
     if s.worker_alive(meta):
@@ -343,17 +364,7 @@ def _stop_worker(s: Session, kind: str, wait_s: float = 15) -> None:
             time.sleep(0.5)
             if not s.worker_alive():
                 break
-    meta = s.read()
-    if s.worker_alive(meta) or any(meta.get(k) for k in PID_KEYS):
-        for k in PID_KEYS:
-            pid = meta.get(k)
-            # after a crash the pids are old: never kill a stranger that has got one of them since
-            if pid and proc.pid_alive(int(pid), meta.get(f"{k}_started")):
-                try:
-                    proc.kill_tree(int(pid))
-                except Exception:
-                    pass
-        s.update(heartbeat_ts=None, **dict.fromkeys(PID_KEYS))
+    _kill_recorded(s, s.read())
 
 
 def cancel(cfg: Config, session_id: str) -> dict:

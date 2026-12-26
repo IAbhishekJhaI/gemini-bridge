@@ -4,7 +4,7 @@
   * the agy PreToolUse hook (agent/hook.py), which sees EVERY tool step before it runs, including
     file writes that never raise an ACP permission request;
   * ACP `session/request_permission`, as a second layer for the tools that do ask.
-Anything the policy does not recognise is denied. See SECURITY.md (Agent mode).
+Anything the policy does not recognise is denied. See SECURITY.md.
 """
 from __future__ import annotations
 
@@ -50,8 +50,12 @@ GIT_BAD_LONG = ("--output", "--ext-diff", "--no-index", "--open-files-in-pager",
                 "--git-dir", "--work-tree")
 # `git grep -O<cmd>` runs a program; letters that take a value end the cluster (`-eFOO`)
 GIT_GREP_PAGER = re.compile(r"^-[^-efmABCO]*O")
-RG_BAD_LONG = {"--pre", "--hostname-bin", "--hidden", "--unrestricted"}
+RG_BAD_LONG = {"--pre", "--pre-glob", "--hostname-bin", "--hidden", "--unrestricted"}     # and --no-ignore*
 RG_BAD_SHORT = re.compile(r"^-[^-efgtTABCEjmMrd]*[u.]")
+
+# variables cmd.exe computes itself, so they are not in os.environ
+CMD_DYNAMIC_VARS = {"CD", "DATE", "TIME", "RANDOM", "ERRORLEVEL", "CMDCMDLINE", "CMDEXTVERSION",
+                    "HIGHESTNUMANODENUMBER", "FIRMWARE_TYPE", "__CD__", "__APPDIR__"}
 
 _SHELL_META = re.compile(r"[;|&`$<>(){}\r\n]")
 _GIT_REV_BRACES = re.compile(r"(?<=[\w@^~])[@^]\{[\w-]*\}")       # HEAD@{1}, HEAD^{commit}
@@ -82,10 +86,21 @@ def split_command(cmd: str) -> list[str]:
         return []
 
 
+def _program(argv: list[str]) -> str:
+    return re.sub(r"\.(exe|cmd|bat)$", "", argv[0].lower())
+
+
+def _drop_no_pager(argv: list[str]) -> list[str]:
+    """`git --no-pager x` is `git x` to every rule: the option is harmless, but hides the subcommand."""
+    while _program(argv) == "git" and argv[1:2] == ["--no-pager"]:
+        argv = [argv[0], *argv[2:]]
+    return argv
+
+
 def _expands_env(cmd: str) -> bool:
     """True if cmd.exe would expand a %NAME% in it. Only real variable names count, so git formats
-    such as `--format=%h%n%s` stay usable; `%NAME:...%` also covers dynamic ones such as %CD:~0,3%."""
-    names = {k.upper() for k in os.environ}
+    such as `--format=%h%n%s` stay usable; a colon means a substring or replacement (%CD:~0,3%)."""
+    names = {k.upper() for k in os.environ} | CMD_DYNAMIC_VARS
     return any(":" in seg or seg.upper() in names for seg in cmd.split("%")[1:-1] if seg)
 
 
@@ -169,7 +184,7 @@ class Policy:
         except ValueError:
             return False
         parts = PurePosixPath(rel).parts
-        pats = [d.lower() for d in self.deny_paths]
+        pats = [d.lower() for d in self.deny_paths] + [".git"]
         return any(fnmatch.fnmatchcase(part.lower(), pat) for part in parts for pat in pats)
 
     @staticmethod
@@ -214,7 +229,7 @@ class Policy:
             if full is None or not any(self._within(full, r) for r in roots):
                 return "deny", f"read outside the workspace: {p}"
             if self._within(full, self._root) and self._denied_name(full, self._root):
-                return "deny", f"denied path (deny_paths): {p}"
+                return "deny", f"denied path (deny_paths or .git): {p}"
         return "allow", "read inside the workspace"
 
     def check_write(self, paths: list[str]) -> tuple[str, str]:
@@ -229,9 +244,7 @@ class Policy:
             if not self._within(full, scope.resolve() if scope.exists() else scope):
                 return "deny", f"this session may only write under {ARTIFACTS_DIR}/: {p}"
             if self._denied_name(full, root):
-                return "deny", f"denied path (deny_paths): {p}"
-            if full.name == ".git" or ".git" in full.relative_to(root).parts:
-                return "deny", f"writes inside .git are not allowed: {p}"
+                return "deny", f"denied path (deny_paths or .git): {p}"
         return "allow", "write inside the workspace"
 
     def _is_denied_part(self, text: str) -> bool:
@@ -261,6 +274,7 @@ class Policy:
         argv = split_command(cmd)
         if not argv:
             return "deny", "could not parse the command"
+        argv = _drop_no_pager(argv)
         if "/" in argv[0] or "\\" in argv[0]:
             return "deny", "run programs by bare name, not by path"
         for pat in self.deny_commands:
@@ -281,19 +295,20 @@ class Policy:
     def _bad_flag(argv: list[str]) -> str | None:
         """Options that make an otherwise read-only program write files, run another program, or
         read files git and ripgrep skip by default."""
-        prog, args = re.sub(r"\.(exe|cmd|bat)$", "", argv[0].lower()), argv[1:]
+        prog, args = _program(argv), argv[1:]
         if prog == "git":
-            if args and args[0].startswith("-") and args[0] not in ("--version", "--help", "--no-pager"):
+            if args and args[0].startswith("-") and args[0] not in ("--version", "--help"):
                 return f"git options before the subcommand are not allowed: {args[0]}"
             for a in args[1:]:
                 name = a.split("=", 1)[0]
-                if len(name) > 4 and any(f.startswith(name) for f in GIT_BAD_LONG):
+                if len(name) > 2 and any(f.startswith(name) for f in GIT_BAD_LONG):
                     return f"git option is not allowed: {name}"
                 if args[0] == "grep" and GIT_GREP_PAGER.match(a):
                     return f"git option is not allowed: {a} (it runs a program)"
         elif prog == "rg":
             for a in args:
-                if a.split("=", 1)[0] in RG_BAD_LONG or RG_BAD_SHORT.match(a):
+                if a.split("=", 1)[0] in RG_BAD_LONG or a.startswith("--no-ignore") \
+                        or RG_BAD_SHORT.match(a):
                     return f"rg option is not allowed: {a}"
         return None
 
@@ -339,7 +354,7 @@ class Policy:
                 return f"command argument outside the workspace: {v}"
             return None
         if any(self._denied_name(full, r) for r in roots):        # short names and links, once resolved
-            return f"command argument names a denied path (deny_paths): {v}"
+            return f"command argument names a denied path (deny_paths or .git): {v}"
         return None
 
     def check_urls(self, urls: list[str], *, require: bool) -> tuple[str, str]:

@@ -109,6 +109,10 @@ class BrowserHost:
     def stop(self) -> None:
         if self.p is not None and self.p.poll() is None:
             proc.kill_tree(self.p.pid)
+            try:
+                self.p.wait(timeout=5)             # until then Windows keeps its files and folders locked
+            except subprocess.TimeoutExpired:
+                pass
         if self._fh:
             try:
                 self._fh.close()

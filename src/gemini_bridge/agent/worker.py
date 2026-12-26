@@ -25,7 +25,7 @@ from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator
 
-from .. import config as config_mod, env as env_mod, proc
+from .. import __version__, config as config_mod, env as env_mod, proc
 from ..profiles import load_profile
 from ..store import Store
 from . import policy as policy_mod
@@ -171,6 +171,10 @@ class DevServer:
     def stop(self) -> None:
         if self.p is not None and self.p.poll() is None:
             proc.kill_tree(self.p.pid)
+            try:
+                self.p.wait(timeout=5)             # until then Windows keeps its files and folders locked
+            except subprocess.TimeoutExpired:
+                pass
         try:
             self._fh.close()
         except Exception:
@@ -420,7 +424,7 @@ class Worker:
         init = self.client.request("initialize", {
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
-            "clientInfo": {"name": "gemini-bridge", "version": "0.2"},
+            "clientInfo": {"name": "gemini-bridge", "version": __version__},
         }, timeout=120)
         caps = (init or {}).get("agentCapabilities") or {}
         mcp_servers = [s for s in self.ag.get("mcp_servers", []) if isinstance(s, dict)]
@@ -611,7 +615,7 @@ class Worker:
             # Wait until its tool steps go quiet, then ask the main agent to collect the result.
             self._subagent_live = False
             if not self._wait_subagent_quiet():
-                return end()                             # cancelled or closed; the state is already set
+                return end()                             # cancelled, closed or timed out
             end("subturn_end")
             return self._run_turn(
                 "Your browser subagent has finished or gone quiet. Collect its result "
@@ -636,7 +640,8 @@ class Worker:
         self._set_idle()
 
     def _wait_subagent_quiet(self, quiet_s: float = 20, cap_s: float = 900) -> bool:
-        """True once no tool step has passed the hook for `quiet_s`; False if cancelled/closed."""
+        """True once no tool step has passed the hook for `quiet_s`; False if the session was
+        cancelled, closed or ran out of time, with the state already set."""
         self.ev.emit("notice", text="waiting for the browser subagent to finish")
         t0 = time.monotonic()
         self._last_hook_ts = max(self._last_hook_ts, t0)
@@ -648,7 +653,11 @@ class Worker:
                     self.stop.set()
                     return False
                 self._deferred.append(item)
-            if time.monotonic() - self._last_hook_ts > quiet_s or self._session_expired():
+            if self._session_expired():
+                self.set_state("timed_out", reason="session_timeout")
+                self.stop.set()
+                return False
+            if time.monotonic() - self._last_hook_ts > quiet_s:
                 return True
             time.sleep(1)
         return True

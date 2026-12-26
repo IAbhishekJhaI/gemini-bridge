@@ -103,7 +103,7 @@ Every MCP call returns quickly. The long-running work runs in the detached backg
    - prompts the bridge adds itself end with a `subturn_end` event; `turn_end` marks the end of the whole turn, and `agent_wait` returns when the state settles;
    - the session transitions to `idle` and watches `inbox/` for `agent_send` follow-ups until `idle_timeout_s` (after which the worker exits, and a later `agent_send` respawns and resumes via `session/load`). `inbox.lock` covers the worker's last look at the inbox and its shutdown, so a message sent at that moment is never lost.
 
-Session states: `starting → working ⇄ idle`, ending in `failed`, `cancelled`, `timed_out`, or `closed`. `orphaned` means the worker stopped without writing a terminal state.
+Session states: `starting → working ⇄ idle`, ending in `failed`, `cancelled`, `timed_out`, or `closed`. `orphaned` means the worker stopped without writing a terminal state; `agent_send` then kills whatever it left running and resumes the session with a new worker.
 
 ## Data flow & state layout
 

@@ -19,8 +19,8 @@ This document describes the exact boundaries enforced and what the bridge does *
   - commands only from `allow_commands`, one plain command at a time: no shell operators, no
     path-qualified programs, `deny_commands` wins (push, remote/config changes, installs, ...).
     Arguments may not name `.git` or `deny_paths` files or leave the worktree, and options that turn
-    a read-only program into one that writes or executes (`git --output`, `git grep -O`, `rg --pre`,
-    ...) are refused;
+    a read-only program into one that writes, executes, or reads hidden and ignored files (`git --output`,
+    `git grep -O`, `rg --pre`, `rg --no-ignore`, ...) are refused;
   - no web search, subagents, swarms, workflows, or schedules by default (configurable). The one
     exception is `agy`'s built-in browser subagent;
   - browser navigation and fetches only to `allow_hosts` (loopback by default); unknown tools denied.

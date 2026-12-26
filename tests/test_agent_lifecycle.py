@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -15,12 +16,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from gemini_bridge import BridgeError, store
+from gemini_bridge import BridgeError, proc, store
 from gemini_bridge.agent import ops, worktree as wt_mod
 from gemini_bridge.agent.acp import AcpError
 from gemini_bridge.agent.browser import BrowserHost
 from gemini_bridge.agent.policy import ARTIFACTS_DIR
-from gemini_bridge.agent.session import Session
+from gemini_bridge.agent.session import Session, pid_fields
 from gemini_bridge.agent.worker import StartupError, Worker
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -239,11 +240,10 @@ class WorkerUnitTests(AgentBase):
         w = self.worker()
         w.s.update(agent_pid=11, chrome_pid=12, serve_pid=13, worker_pid=14, heartbeat_ts=None)
         with mock.patch.object(ops.proc, "kill_tree") as kill, \
-                mock.patch.object(ops.proc, "pid_alive", return_value=True):
+                mock.patch.object(ops.proc, "pid_alive", side_effect=[True] * 4 + [False] * 4):
             ops._stop_worker(w.s, "close")
         self.assertEqual([c.args[0] for c in kill.call_args_list], [11, 12, 13, 14])
         self.assertFalse(any(w.s.read()[k] for k in ops.PID_KEYS))
-
 
     @unittest.skipUnless(os.name == "nt", "on POSIX kill_tree only hits process group leaders")
     def test_stop_spares_a_process_that_reused_a_recorded_pid(self):
@@ -260,6 +260,57 @@ class WorkerUnitTests(AgentBase):
         finally:
             p.kill()
             p.stdin.close()
+
+
+    def test_session_timeout_while_waiting_for_the_browser_subagent(self):
+        w = self.worker()
+        w.client, w.acp_sid, w._subagent_live = mock.Mock(), "s", True
+        w.client.request.return_value = {"stopReason": "end_turn"}
+        w._harvest = lambda: setattr(w, "created_ts", 0)        # time runs out during the wait
+        w._run_turn("x")
+        self.assertEqual(w.s.read()["state"], "timed_out")
+        self.assertEqual(w.client.request.call_count, 1)        # no second prompt
+        self.assertTrue(w.stop.is_set())
+
+
+class ProcTests(unittest.TestCase):
+    def spawn(self, code: str) -> subprocess.Popen:
+        kw = {} if os.name == "nt" else {"start_new_session": True}
+        p = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, **kw)
+        self.addCleanup(lambda: (p.kill(), p.communicate()))
+        return p
+
+    @unittest.skipUnless(os.name == "nt", "taskkill is Windows only")
+    def test_kill_tree_works_without_taskkill(self):
+        for failure in ({"return_value": mock.Mock(returncode=1)}, {"side_effect": FileNotFoundError()},
+                        {"side_effect": subprocess.TimeoutExpired("taskkill", 30)}):
+            p = self.spawn("import subprocess, sys\n"
+                           "c = subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE)\n"
+                           "print(c.pid, flush=True)\ninput()")
+            child = int(p.stdout.readline())
+            born = proc.start_time(child)
+            with mock.patch.object(proc.subprocess, "run", **failure):
+                proc.kill_tree(p.pid)
+            p.wait(timeout=5)
+            t0 = time.monotonic()
+            while proc.pid_alive(child, born) and time.monotonic() - t0 < 5:
+                time.sleep(0.05)
+            self.assertFalse(proc.pid_alive(child, born), failure)
+
+    @unittest.skipUnless(os.name == "nt", "pid 4 is the Windows kernel")
+    def test_a_process_we_may_not_inspect_is_not_ours(self):
+        self.assertTrue(proc.pid_alive(4))
+        self.assertFalse(proc.pid_alive(4, 1))
+
+    def test_an_exited_child_is_not_alive(self):
+        p = self.spawn("input()")
+        self.assertTrue(proc.pid_alive(p.pid))
+        p.stdin.write(b"\n")
+        p.stdin.flush()
+        t0 = time.monotonic()
+        while proc.pid_alive(p.pid) and time.monotonic() - t0 < 5:      # nobody calls p.wait()
+            time.sleep(0.05)
+        self.assertFalse(proc.pid_alive(p.pid))
 
 
 class BrowserArgsTests(unittest.TestCase):
@@ -311,6 +362,23 @@ class LifecycleTests(AgentBase):
             self.assertEqual(self.settle(sid)["state"], "idle")
         users = [e["text"] for e in Session(self.state / "agent", sid).read_events() if e["type"] == "user"]
         self.assertEqual(users, [f"msg{i}" for i in range(4)])
+
+    def test_resuming_after_a_crash_kills_what_the_worker_left_behind(self):
+        cfg = self.cfg()
+        sid = ops.start(cfg, task="x", profile="agent")["session_id"]
+        self.settle(sid)
+        s = Session(self.state / "agent", sid)
+        old = s.read()
+        os.kill(old["worker_pid"], signal.SIGTERM)              # only the worker: agy loses its parent
+        self.wait_worker_gone(sid)
+        kw = {} if os.name == "nt" else {"start_new_session": True}
+        server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **kw)
+        self.addCleanup(server.kill)
+        s.update(**pid_fields("serve_pid", server.pid))
+        self.assertTrue(ops.send(cfg, sid, "hello")["worker_restarted"])
+        self.assertIsNotNone(server.wait(timeout=5))
+        self.assertFalse(proc.pid_alive(old["agent_pid"], old["agent_pid_started"]))
+        self.assertEqual(self.settle(sid)["state"], "idle")
 
     def test_broken_serve_fails_before_agy_starts(self):
         self.write_user_cfg(allow_serve_commands=["no-such-program-xyz"], serve_ready_timeout_s=5)

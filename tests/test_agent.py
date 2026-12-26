@@ -71,6 +71,13 @@ class PolicyTests(unittest.TestCase):
         p = Policy(worktree=str(self.root), read_roots=[str(self.root.parent / "shared")])
         self.assertEqual(p.decide("read_file", {"Path": str(self.root.parent / "shared" / "x")})[0], "allow")
 
+    def test_git_dir_is_off_limits_whatever_deny_paths_says(self):
+        p = Policy(worktree=str(self.root), deny_paths=["*.pem"], allow_commands=["cat *"])
+        for tool in ("read_file", "write_file"):
+            self.assertEqual(p.decide(tool, {"Path": "sub/.git/config"})[0], "deny", tool)
+            self.assertEqual(p.decide(tool, {"Path": ".gitignore"})[0], "allow", tool)
+        self.assertEqual(p.check_command("cat .git/config")[0], "deny")
+
     def test_commands(self):
         ok = ["npm run build", "git status", "pytest -q tests", 'npm run "lint"']
         bad = ["git push origin main", "npm run deploy", "curl https://x", "npm run build; curl x",
@@ -122,9 +129,14 @@ class PolicyTests(unittest.TestCase):
             "git grep -Ocalc foo", "git grep -nOcalc foo", "git grep --open-files-in-pager=calc foo",
             "git grep --open=calc foo", "git grep --no-index foo", "git diff --no-index a b", "git show --ext-diff",
             "rg --pre calc foo", "rg --pre=calc foo", "rg --hostname-bin=calc foo", "rg --hidden KEY",
-            "rg -uuu KEY", "rg -n. KEY"])
-        anygit = self.default_policy(allow_commands=["git *"], deny_commands=[])
-        self.check(anygit, "deny", ["git -c core.pager=calc diff", "git -C .. status", "git --git-dir=x log"])
+            "rg -uuu KEY", "rg -n. KEY", "rg --no-ignore KEY", "rg --no-ignore-vcs KEY", "rg --pre-glob=* KEY",
+            "git grep --op=calc foo", "git grep --op calc foo"])          # git accepts abbreviations
+        anygit = self.default_policy(allow_commands=["git *"])
+        for pre in ("git", "git --no-pager", "git --no-pager --no-pager", "git.exe --no-pager"):
+            self.check(anygit, "deny", [f"{pre} {c}" for c in (
+                "-c core.pager=calc diff", "-C .. status", "--git-dir=x log", "grep -Ocalc foo", "diff --output=x")])
+        self.check(anygit, "deny", ["git push", "git --no-pager push origin main"])       # deny_commands
+        self.check(self.default_policy(), "allow", ["git --no-pager diff", "git --no-pager log -n5"])
 
     def test_ordinary_commands_still_work(self):
         self.check(self.default_policy(), "allow", [
@@ -138,7 +150,8 @@ class PolicyTests(unittest.TestCase):
     def test_env_expansion(self):
         with mock.patch.dict(os.environ, {"GB_HOME": "x"}):
             self.check(self.default_policy(), "deny", [
-                "type %GB_HOME%/x", "type %gb_home%/x", "git log --format=%h%GB_HOME%", "type %CD:~0,3%x"])
+                "type %GB_HOME%/x", "type %gb_home%/x", "git log --format=%h%GB_HOME%", "type %CD:~0,3%x",
+                r"type %CD%\..\x", "type %__APPDIR__%x", "ls %cmdcmdline%", "ls %RANDOM%"])
 
     def test_linked_dirs_are_read_only_for_commands(self):
         shared = (self.root.parent / "gb-shared").resolve()
