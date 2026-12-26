@@ -4,7 +4,8 @@ the detached worker that owns the agy process, so everything survives restarts o
     <state_dir>/agent/sessions/<id>/
         meta.json        session metadata + state machine (atomic writes, guarded by meta.lock)
         events.jsonl     condensed event stream, one JSON object per line, with a growing `seq`
-        inbox/           follow-up messages and control requests for the worker (one file each)
+        inbox/           follow-up messages and control requests for the worker (one file each);
+                         inbox.lock makes "is the worker still listening?" and posting one step
         artifacts/       screenshots and other files harvested from the session
         home/            the throwaway profile agy runs under
         *.log            wire log, agy stderr, dev-server output
@@ -21,13 +22,18 @@ import threading
 import time
 from pathlib import Path
 
-from .. import BridgeError
+from .. import BridgeError, proc
 from ..lock import file_lock
-from ..store import atomic_write_json, new_id, now_iso, safe_id
+from ..store import atomic_write_json, new_id, now_iso, retry_busy, safe_id
 
 ACTIVE = ("starting", "working", "idle")
 TERMINAL = ("failed", "cancelled", "timed_out", "closed")
 HEARTBEAT_STALE_S = 30
+
+
+def pid_fields(key: str, pid: int) -> dict:
+    """meta fields that identify a process even after its pid has been reused."""
+    return {key: pid, f"{key}_started": proc.start_time(pid)}
 
 
 class Session:
@@ -46,13 +52,22 @@ class Session:
 
     def read(self) -> dict:
         try:
-            return json.loads(self.meta_path.read_text(encoding="utf-8"))
+            return json.loads(retry_busy(lambda: self.meta_path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             raise BridgeError(f"unknown session {self.id!r}") from None
 
     def update(self, **fields) -> dict:
+        return self._update(None, fields)
+
+    def update_as(self, token: str | None, **fields) -> dict:
+        """update(), skipped when another worker has taken the session over since."""
+        return self._update((token,), fields)
+
+    def _update(self, owner: tuple | None, fields: dict) -> dict:
         with file_lock(self.dir / "meta.lock", timeout_s=30):
             meta = self.read()
+            if owner is not None and meta.get("worker_token") != owner[0]:
+                return meta
             meta.update(fields)
             meta["updated"] = now_iso()
             atomic_write_json(self.meta_path, meta)
@@ -60,8 +75,11 @@ class Session:
 
     def worker_alive(self, meta: dict | None = None) -> bool:
         meta = meta or self.read()
-        hb = meta.get("heartbeat_ts")
-        return bool(hb) and (time.time() - float(hb)) < HEARTBEAT_STALE_S
+        hb, pid = meta.get("heartbeat_ts"), meta.get("worker_pid")
+        if not hb or (time.time() - float(hb)) >= HEARTBEAT_STALE_S:
+            return False
+        # a worker that was killed, or could not write its goodbye, leaves a fresh heartbeat behind
+        return not pid or proc.pid_alive(int(pid), meta.get("worker_pid_started"))
 
     def effective_state(self, meta: dict | None = None) -> str:
         meta = meta or self.read()
@@ -101,6 +119,14 @@ class Session:
         return out
 
     # --- inbox ------------------------------------------------------------------
+    def inbox_lock(self):
+        """Held by agent_send while it posts, and by the worker from its last look at the inbox until
+        it has fully shut down. Not reentrant."""
+        return file_lock(self.dir / "inbox.lock", timeout_s=90, poll_s=0.05)
+
+    def has_mail(self) -> bool:
+        return self.inbox.exists() and any(self.inbox.glob("*.json"))
+
     def post(self, kind: str, **body) -> Path:
         """Queue a message for the worker: kind is 'message', 'cancel' or 'close'."""
         self.inbox.mkdir(parents=True, exist_ok=True)
@@ -115,12 +141,13 @@ class Session:
         out = []
         for p in sorted(self.inbox.glob("*.json")):
             try:
-                out.append(json.loads(p.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError):
-                pass
-            try:
-                p.unlink()
+                text = retry_busy(lambda: p.read_text(encoding="utf-8"))
+                retry_busy(p.unlink)
             except OSError:
+                continue            # still there: picked up on the next poll, never delivered twice
+            try:
+                out.append(json.loads(text))
+            except json.JSONDecodeError:
                 pass
         return out
 

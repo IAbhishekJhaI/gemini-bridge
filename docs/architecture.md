@@ -71,7 +71,7 @@ Every MCP call returns quickly. The long-running work runs in the detached backg
 ## Inside a session
 
 1. **`agent_start` (`ops.py`):**
-   - verifies `agent.enabled`, validates the profile (`kind == "agent"`), checks any `url` against `allow_hosts`, and checks `active_count() < max_sessions`;
+   - verifies `agent.enabled`, validates the profile (`kind == "agent"`), checks any `url` against `allow_hosts` and `serve` against `allow_serve_commands`, and checks `active_count() < max_sessions`;
    - creates the session folder and a git worktree on branch `gemini/<id>` from `base`;
    - links `link_dirs` (default `node_modules`) from your workspace into the worktree;
    - renders the task prompt with nonce-tagged context files and the report JSON Schema (`ui-test` prepends `/browser `);
@@ -80,8 +80,9 @@ Every MCP call returns quickly. The long-running work runs in the detached backg
 2. **Worker preparation (`worker.py`):**
    - writes `policy.json` for this session;
    - builds a throwaway `HOME` via `env.py` and installs `hooks.json` + a platform hook launcher pointing at `gemini_bridge.agent.hook`;
-   - starts the optional `serve` dev server and waits for `url` to respond;
+   - starts the optional `serve` dev server (its port must be free) and waits for `url` to respond;
    - starts the isolated Chrome (`BrowserHost`) when a browser check may run;
+   - fails the session here, before any quota is spent, if `serve` does not come up or a `browser_first` profile has no Chrome (a resumed session carries on with a warning);
    - launches `agy acp --disable-telemetry --sandbox` with the worktree as `cwd`.
 
 3. **ACP handshake (`acp.py`):**
@@ -99,7 +100,8 @@ Every MCP call returns quickly. The long-running work runs in the detached backg
    - if `agy`'s async browser subagent ran, the worker waits until hook activity goes quiet (20 s) and sends one follow-up turn to collect its result;
    - screenshots and artifacts are harvested into `artifacts/`;
    - the last ` ```json ` block is validated against the profile's schema (with one automatic fix-it retry if invalid);
-   - the session transitions to `idle` and watches `inbox/` for `agent_send` follow-ups until `idle_timeout_s` (after which the worker exits, and a later `agent_send` respawns and resumes via `session/load`).
+   - prompts the bridge adds itself end with a `subturn_end` event; `turn_end` marks the end of the whole turn, and `agent_wait` returns when the state settles;
+   - the session transitions to `idle` and watches `inbox/` for `agent_send` follow-ups until `idle_timeout_s` (after which the worker exits, and a later `agent_send` respawns and resumes via `session/load`). `inbox.lock` covers the worker's last look at the inbox and its shutdown, so a message sent at that moment is never lost.
 
 Session states: `starting → working ⇄ idle`, ending in `failed`, `cancelled`, `timed_out`, or `closed`. `orphaned` means the worker stopped without writing a terminal state.
 

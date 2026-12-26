@@ -49,6 +49,15 @@ AGENT_DEFAULTS = {
         "git checkout *", "git switch *", "git reset *", "git rebase *", "git merge *",
         "npm install *", "npm install", "npm ci", "npm ci *", "npm publish *",
     ],
+    # `serve` of agent_start: checked like allow_commands, but Gemini itself cannot run these
+    "allow_serve_commands": [
+        "npm run *", "npm start", "npm start *", "pnpm run *", "pnpm dev", "pnpm dev *",
+        "pnpm start", "pnpm start *", "yarn run *", "yarn dev", "yarn dev *", "yarn start",
+        "yarn start *", "bun run *", "npx vite", "npx vite *", "npx next dev", "npx next dev *",
+        "python -m http.server", "python -m http.server *", "python3 -m http.server",
+        "python3 -m http.server *", "python manage.py runserver", "python manage.py runserver *",
+        "flask run", "flask run *", "uvicorn *",
+    ],
     "allow_hosts": ["localhost", "127.0.0.1", "[::1]"],
     "link_dirs": ["node_modules"],    # shared from the main workspace into worktrees
     "mcp_servers": [],                # ACP mcpServers entries the bridge passes to every session
@@ -160,7 +169,7 @@ def _finish(raw: dict) -> dict:
         ag["command"] = [ag["command"]]
     if not ag["command"] or not all(isinstance(c, str) for c in ag["command"]):
         raise BridgeError("agent: 'command' must be a non-empty list of strings")
-    for k in ("allow_commands", "deny_commands", "allow_hosts", "link_dirs", "mcp_servers",
+    for k in ("allow_commands", "deny_commands", "allow_serve_commands", "allow_hosts", "link_dirs", "mcp_servers",
               "env_passthrough", "copy_from_home"):
         if not isinstance(ag[k], list):
             raise BridgeError(f"agent: {k!r} must be a list")

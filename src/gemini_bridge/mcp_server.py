@@ -69,7 +69,8 @@ async def agent_start(task: str, profile: str | None = None, base: str = "HEAD",
         base: git revision the worktree starts from (default HEAD; uncommitted changes are not included).
         files: workspace files to paste into the task prompt as extra context.
         url: local URL of the running app (http://localhost:PORT/...) for browser checks.
-        serve: command that starts the app inside the worktree (e.g. "npm run dev"); needs `url`.
+        serve: command that starts the app inside the worktree (e.g. "npm run dev"); pass `url` too.
+            Must match agent.allow_serve_commands, and nothing else may be using the url's port.
         model: an agy model id, e.g. "gemini-4-neon-high" or "gemini-4-neon-low".
     """
     from .agent import ops

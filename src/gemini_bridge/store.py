@@ -1,12 +1,14 @@
 """Local state: atomic JSON writes, safe IDs, and a tamper-evident (hash-chained) audit log."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
 import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -28,18 +30,33 @@ def canonical(obj) -> str:
     return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
+def retry_busy(fn, attempts: int = 50, delay_s: float = 0.02):
+    """Call fn(), retrying briefly while the file is busy: Windows refuses to open, replace or delete
+    a file in the instant another process reads or replaces it (PermissionError), or while a virus
+    scanner or indexer has it mapped (EINVAL)."""
+    for i in range(attempts):
+        try:
+            return fn()
+        except OSError as e:
+            busy = isinstance(e, PermissionError) or (os.name == "nt" and e.errno == errno.EINVAL)
+            if not busy or i == attempts - 1:
+                raise
+            time.sleep(delay_s)
+
+
 def atomic_write_json(path: Path, obj) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".json")
+    # not *.json: readers that glob a directory (the inbox) must never see a half-written file
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".part")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        retry_busy(lambda: os.replace(tmp, path))
     finally:
         if os.path.exists(tmp):
-            os.unlink(tmp)
+            retry_busy(lambda: os.unlink(tmp))
 
 
 def _last_line(path: Path) -> bytes | None:

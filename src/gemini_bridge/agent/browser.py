@@ -6,8 +6,8 @@ file. The bridge starts that Chrome itself, so the agent never touches the user'
 
   * fresh profile (no cookies, logins or extensions of the user's own Chrome)
   * headless by default
-  * network limited to loopback: every other host goes to a dead proxy, and DNS for anything
-    but the allowed local names fails, so clicking an outbound link cannot reach the internet
+  * network limited to allow_hosts (loopback by default): every other host goes to a dead proxy and
+    fails to resolve, so clicking an outbound link cannot reach the internet
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 
 from .. import proc
 
@@ -63,19 +64,26 @@ class BrowserHost:
         self._fh = None
 
     def args(self) -> list[str]:
-        names = [h for h in self.allow_hosts if not h.replace(".", "").isdigit() and ":" not in h]
+        # An allowed host needs both: the resolver rule applies to IP literals too, and the dead
+        # proxy catches everything Chrome does not already treat as loopback.
+        names, bypass = [], []
+        for h in self.allow_hosts:
+            v6 = ":" in h
+            names += [h, f"[{h}]"] if v6 else [h]
+            bypass.append(f"[{h}]" if v6 else h)
         rules = "MAP * ~NOTFOUND" + "".join(f", EXCLUDE {h}" for h in names)
         a = [self.exe, f"--user-data-dir={self.udd}", "--remote-debugging-port=0",
              "--no-first-run", "--no-default-browser-check", "--disable-sync",
              "--disable-background-networking", "--disable-component-update",
              "--disable-default-apps", "--disable-extensions",
-             "--proxy-server=http://127.0.0.1:9",        # dead proxy for every non-loopback request
+             "--proxy-server=http://127.0.0.1:9",        # dead proxy for every host not allowed
+             f"--proxy-bypass-list={','.join(bypass)}",
              f"--host-resolver-rules={rules}", "--window-size=1366,900"]
         if self.headless:
             a.append("--headless=new")
         return [*a, "about:blank"]
 
-    def start(self, timeout_s: float = 30) -> tuple[bool, str]:
+    def start(self, timeout_s: float = 30, on_spawn: Callable[[int], object] | None = None) -> tuple[bool, str]:
         self.udd.mkdir(parents=True, exist_ok=True)
         port_file = self.udd / "DevToolsActivePort"
         if port_file.exists():
@@ -87,6 +95,8 @@ class BrowserHost:
         self.p = subprocess.Popen(self.args(), stdin=subprocess.DEVNULL,
                                   stdout=self._fh or subprocess.DEVNULL,
                                   stderr=subprocess.STDOUT if self._fh else subprocess.DEVNULL, **kwargs)
+        if on_spawn:
+            on_spawn(self.p.pid)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if port_file.exists() and port_file.stat().st_size > 0:

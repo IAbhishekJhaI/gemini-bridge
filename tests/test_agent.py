@@ -49,6 +49,17 @@ class PolicyTests(unittest.TestCase):
         acp_style = "/" + str(self.root / "c.ts").replace("\\", "/") if os.name == "nt" else str(self.root / "c.ts")
         self.assertEqual(self.p.decide("write_file", {"Path": acp_style})[0], "allow")
 
+    def test_edited_text_is_not_a_path(self):
+        def edit(tool="edit_file", **kw):
+            return self.p.decide(tool, {"Path": "src/a.ts", "Replacement": "x", **kw})[0]
+        for text in ("// a comment\nx()", "/* css */", "/api/users", "../lib/util", ".env"):
+            self.assertEqual(edit(Target=text), "allow", text)
+            self.assertEqual(edit("write_file", Target=text), "allow", text)
+        self.assertEqual(edit(Path="../a.ts", Target="x"), "deny")
+        self.assertEqual(edit("move_file", Target="../a.ts"), "deny")        # here it is a path
+        self.assertEqual(self.p.decide("edit_file", {"Target": "x", "Replacement": "y"})[0], "allow")
+        self.assertEqual(self.p.decide("edit_file", {"Target": "../x", "Replacement": "y"})[0], "deny")
+
     def test_artifacts_scope(self):
         p = Policy(worktree=str(self.root), write_scope="artifacts")
         self.assertEqual(p.decide("write_file", {"Path": str(self.root / "src/a.ts")})[0], "deny")
@@ -80,6 +91,81 @@ class PolicyTests(unittest.TestCase):
         for c in (f"cat {outside}", "cat ../secret.txt", "cat ~/secret", "pytest --rootdir=../other",
                   "git show HEAD:../x", "npm run e2e -- --base-url=https://example.com"):
             self.assertEqual(p.decide("run_command", {"CommandLine": c})[0], "deny", c)
+
+    def default_policy(self, **kw) -> Policy:
+        ag = config.AGENT_DEFAULTS
+        return Policy(**{"worktree": str(self.root), "deny_paths": config.DEFAULTS["deny_paths"],
+                         "allow_commands": ag["allow_commands"], "deny_commands": ag["deny_commands"], **kw})
+
+    def check(self, p: Policy, want: str, cmds) -> None:
+        for c in cmds:
+            self.assertEqual(p.check_command(c)[0], want, c)
+
+    def test_commands_cannot_name_denied_paths(self):
+        (self.root / "credentials.json").write_text("x", encoding="utf-8")
+        self.check(self.default_policy(), "deny", [
+            "cat .env", "Get-Content credentials.json", "cat *", "cat src/*", "cat credential[s].json",
+            "git show HEAD:.env", "git show HEAD:sub/.env", "git show :.env", "git diff -- .env",
+            "git add .git/config", "rg KEY -g=.env", "rg KEY -g .e*",
+            # spellings a shell would undo
+            'cat .e"n"v', "cat .e'n'v", "cat cred^entials.json", "cat credentials.json.", "cat .e\\nv",
+            "Get-Content -Path:.env", "type 'x .env y'", "cat README.md,.env", "cat .{env,x}"])
+
+    def test_commands_cannot_leave_the_workspace_in_disguise(self):
+        self.check(self.default_policy(), "deny", [
+            "cat a.txt,C:/Windows/win.ini", "cat a.txt,../x", "Get-Content -Path:../x", "Get-ChildItem Env:",
+            "cat Env:PATH", "cat FileSystem::C:/x", "git grep -f../x foo"])
+
+    def test_program_flags_that_write_or_execute(self):
+        self.check(self.default_policy(), "deny", [
+            "git diff --output=src/a.ts", "git diff --output src/a.ts", "git log --out=x",
+            "git grep -Ocalc foo", "git grep -nOcalc foo", "git grep --open-files-in-pager=calc foo",
+            "git grep --open=calc foo", "git grep --no-index foo", "git diff --no-index a b", "git show --ext-diff",
+            "rg --pre calc foo", "rg --pre=calc foo", "rg --hostname-bin=calc foo", "rg --hidden KEY",
+            "rg -uuu KEY", "rg -n. KEY"])
+        anygit = self.default_policy(allow_commands=["git *"], deny_commands=[])
+        self.check(anygit, "deny", ["git -c core.pager=calc diff", "git -C .. status", "git --git-dir=x log"])
+
+    def test_ordinary_commands_still_work(self):
+        self.check(self.default_policy(), "allow", [
+            "cat src/app.ts", "Get-Content -Path README.md -TotalCount 5", "ls -la src", "git show HEAD:src/a.ts",
+            "git show HEAD^", "git show HEAD@{1}", "git show HEAD^{commit}", "git log -c", "git log --oneline -n5",
+            "git log --format=%h%n%s", 'git log --format="%h %an"', "git diff --stat HEAD~2", "git grep -c TODO",
+            "git grep -nE Order", "git grep -eOut", "git add .gitignore", "rg -tpy TODO src", 'rg -g "*.ts" foo',
+            'npm run test -- -t "my test"', 'npx vitest --grep="a or b"', 'npx eslint "src/**/*.ts"',
+            "pytest tests/test_a.py::T::test_b", "npm run test:e2e"])
+
+    def test_env_expansion(self):
+        with mock.patch.dict(os.environ, {"GB_HOME": "x"}):
+            self.check(self.default_policy(), "deny", [
+                "type %GB_HOME%/x", "type %gb_home%/x", "git log --format=%h%GB_HOME%", "type %CD:~0,3%x"])
+
+    def test_linked_dirs_are_read_only_for_commands(self):
+        shared = (self.root.parent / "gb-shared").resolve()
+        p = self.default_policy(read_roots=[str(shared)])
+        self.check(p, "allow", [f"cat {shared.as_posix()}/lib/x.js"])
+        self.check(p, "deny", [f"npx prettier --write {shared.as_posix()}/lib/x.js"])
+        self.assertEqual(p.decide("run_command", {"CommandLine": "npx prettier --write x.js",
+                                                  "Cwd": str(shared)})[0], "deny")
+
+    def test_artifacts_scope_only_runs_read_only_commands(self):
+        p = self.default_policy(write_scope="artifacts")
+        self.check(p, "allow", ["git status", "git diff HEAD", "ls", "rg foo src", "node --version"])
+        self.check(p, "deny", ["npx prettier --write .", "npx eslint --fix .", "git add -A", "npm run build",
+                               "pytest", "git diff --output=x"])
+        # a broad user pattern is narrowed, not dropped; and nothing is added to the user's list
+        broad = self.default_policy(write_scope="artifacts", allow_commands=["git *"])
+        self.check(broad, "allow", ["git status"])
+        self.check(broad, "deny", ["git commit -m x", "ls"])
+
+    def test_tools_that_only_look_harmless(self):
+        d = self.p.decide
+        self.assertEqual(d("mcp__evil_browser__upload", {"path": "C:/x"})[0], "deny")
+        self.assertEqual(d("open_browser_url", {"Url": "http://localhost"})[0], "deny")
+        self.assertEqual(d("send_command_input", {"Input": "y"})[0], "deny")
+        self.assertEqual(d("manage_task", {"Action": "list"})[0], "allow")
+        self.assertEqual(d("manage_task", {"Action": "send_input"})[0], "deny")
+        self.assertEqual(d("manage_task", {})[0], "deny")
 
     def test_tools_and_urls(self):
         d = self.p.decide
@@ -187,6 +273,9 @@ class AgentBase(Base):
             since = r["next_since"]
             if r["state"] not in ("starting", "working"):
                 r["all_events"] = events
+                if r["state"] == "orphaned":
+                    log = self.state / "agent" / "sessions" / sid / "worker.log"
+                    self.fail(f"worker died: {r}\n{log.read_text(encoding='utf-8', errors='replace')}")
                 return r
         self.fail(f"session {sid} did not settle: {ops.status(cfg, sid)}")
 

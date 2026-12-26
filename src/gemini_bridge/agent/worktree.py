@@ -153,9 +153,9 @@ def diff(wt: Worktree, deny_paths: list[str], max_bytes: int, include_files: boo
                         max_bytes=max_bytes, use_merge_base=False)
 
 
-def make_patch(wt: Worktree) -> bytes:
-    """Binary-safe patch of everything changed in the worktree (tracked and untracked) against
-    base_sha, built in a temporary index so the worktree's own index is left alone."""
+def _staged_diffs(wt: Worktree, *formats: list[str]) -> list[bytes]:
+    """`git diff` outputs of everything changed in the worktree (tracked and untracked) against
+    base_sha, all taken from one temporary index so the worktree's own index is left alone."""
     top = Path(wt.path)
     fd, idx = tempfile.mkstemp(prefix="gb-index-")
     os.close(fd)
@@ -167,14 +167,36 @@ def make_patch(wt: Worktree) -> bytes:
             r = _run(args, top, env=env)
             if r.returncode != 0:
                 raise ContextError(f"git {args[0]}: {r.stderr.decode(errors='replace').strip()}")
-        r = _run(["diff", "--cached", "--binary", "--no-color", "--no-ext-diff", wt.base_sha,
-                  "--", wt.prefix or "."], top, env=env)
-        if r.returncode != 0:
-            raise ContextError(f"git diff: {r.stderr.decode(errors='replace').strip()}")
-        return r.stdout
+        out = []
+        for fmt in formats:
+            r = _run(["diff", "--cached", *fmt, "--no-color", "--no-ext-diff", wt.base_sha,
+                      "--", wt.prefix or "."], top, env=env)
+            if r.returncode != 0:
+                raise ContextError(f"git diff: {r.stderr.decode(errors='replace').strip()}")
+            out.append(r.stdout)
+        return out
     finally:
         if os.path.exists(idx):
             os.unlink(idx)
+
+
+def make_patch(wt: Worktree) -> bytes:
+    """Binary-safe patch of the session's changes."""
+    return _staged_diffs(wt, ["--binary"])[0]
+
+
+def make_checked_patch(wt: Worktree) -> tuple[bytes, list[str]]:
+    """The patch, plus the paths it would leave as a symlink or submodule."""
+    patch, raw = _staged_diffs(wt, ["--binary"], ["--raw", "-z", "--no-renames"])
+    return patch, link_paths(raw)
+
+
+def link_paths(raw: bytes) -> list[str]:
+    """Paths whose new mode is a symlink (120000) or submodule (160000) in `git diff --raw -z`. The
+    modes are read here because a patch that only retargets a symlink has no "new file mode" line."""
+    fields = raw.decode("utf-8", errors="replace").split("\0")
+    return [path for meta, path in zip(fields[::2], fields[1::2])
+            if meta.startswith(":") and meta.split()[1] in ("120000", "160000")]
 
 
 def patch_files(repo_top: Path, patch: bytes) -> list[str]:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -18,15 +19,16 @@ from urllib.parse import urlparse
 from .. import BridgeError, proc
 from ..config import Config
 from ..context import Bundle, ContextError, PathPolicy, collect_files, git
-from ..lock import file_lock
+from ..lock import LockTimeout, file_lock
 from ..profiles import load_profile, render
 from ..store import Store
 from . import worktree as wt_mod
-from .policy import ARTIFACTS_DIR
-from .session import ACTIVE, TERMINAL, Session, SessionStore
+from .policy import ARTIFACTS_DIR, Policy
+from .session import ACTIVE, TERMINAL, Session, SessionStore, pid_fields
 
 EVENT_BUDGET = 24_000          # characters of events returned per wait call
 DIFF_BUDGET = 60_000
+PID_KEYS = ("agent_pid", "chrome_pid", "serve_pid", "worker_pid")     # the worker last: it owns the rest
 
 
 # --- shared helpers -------------------------------------------------------------------------------
@@ -53,8 +55,33 @@ def _log(cfg: Config, record: dict) -> None:
         pass
 
 
+def _check_serve(cfg: Config, ag: dict, serve: str) -> None:
+    """`serve` runs outside agy, so no hook sees it: hold it to the same rules as a command."""
+    # any path outside the workspace will do as the root: relative arguments stay inside it, and
+    # absolute ones (the user's own checkout included) do not
+    root = SessionStore(cfg.state_dir).worktrees_dir / "serve-check"
+    pol = Policy(worktree=str(root), deny_paths=list(cfg["deny_paths"]), allow_hosts=list(ag["allow_hosts"]),
+                 allow_commands=list(ag["allow_serve_commands"]), deny_commands=list(ag["deny_commands"]))
+    decision, reason = pol.check_command(serve)
+    if decision != "allow":
+        raise BridgeError(f"serve command refused: {reason}. Allowed patterns are in "
+                          "agent.allow_serve_commands (user config)")
+
+
 def spawn_worker(cfg: Config, s: Session) -> int:
-    cmd = [sys.executable, "-m", "gemini_bridge.agent.worker", str(cfg.state_dir), s.id]
+    token = secrets.token_hex(8)
+    s.update(worker_token=token, heartbeat_ts=time.time(), worker_pid=None)
+    try:
+        pid = _popen_worker(cfg, s, token)
+    except OSError:
+        s.update(heartbeat_ts=None)
+        raise
+    s.update_as(token, **pid_fields("worker_pid", pid))
+    return pid
+
+
+def _popen_worker(cfg: Config, s: Session, token: str) -> int:
+    cmd = [sys.executable, "-m", "gemini_bridge.agent.worker", str(cfg.state_dir), s.id, token]
     log = open(s.dir / "worker.log", "ab")
     kwargs: dict = {"stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT,
                     "cwd": str(s.dir), "close_fds": True}
@@ -69,7 +96,6 @@ def spawn_worker(cfg: Config, s: Session) -> int:
             p = subprocess.Popen(cmd, start_new_session=True, **kwargs)
     finally:
         log.close()
-    s.update(worker_pid=p.pid, heartbeat_ts=time.time())
     return p.pid
 
 
@@ -138,6 +164,9 @@ def start(cfg: Config, *, task: str, profile: str | None = None, base: str = "HE
         hosts = {h.lower().strip("[]") for h in ag["allow_hosts"]}
         if u.scheme not in ("http", "https") or (u.hostname or "").lower().strip("[]") not in hosts:
             raise BridgeError(f"url must be http(s) on an allowed local host ({', '.join(ag['allow_hosts'])})")
+    serve = (serve or "").strip() or None
+    if serve:
+        _check_serve(cfg, ag, serve)
     store = SessionStore(cfg.state_dir)
     policy = PathPolicy(cfg.workspace, cfg["deny_paths"])
     bundle = (collect_files(policy, list(files), ref=None, max_bytes=cfg["max_context_bytes"])
@@ -199,8 +228,9 @@ def wait(cfg: Config, session_id: str, since: int = 0, timeout_s: float | None =
         meta = s.read()
         state = s.effective_state(meta)
         events = s.read_events(since)
+        # the state says when the work is done; turn_end is written just before it changes
         settled = state not in ("starting", "working")
-        if settled or any(e.get("type") in ("turn_end", "error", "violation") for e in events) \
+        if settled or any(e.get("type") in ("error", "violation") for e in events) \
                 or time.monotonic() - t0 >= limit:
             break
         time.sleep(0.5)
@@ -221,17 +251,22 @@ def send(cfg: Config, session_id: str, message: str) -> dict:
     message = (message or "").strip()
     if not message:
         raise BridgeError("message is empty")
-    state = s.effective_state(meta)
-    if state in TERMINAL or state in ("closing",):
-        raise BridgeError(f"session is {state}; start a new one")
-    s.post("message", text=message)
-    s.update(state="working")          # so agent_wait does not return before the worker picks it up
-    resumed = False
-    if not s.worker_alive(meta):
-        if not meta.get("worktree"):
-            raise BridgeError("session has no worktree")
-        spawn_worker(cfg, s)
-        resumed = True
+    try:
+        # under the lock a worker is either listening or completely gone, never half-way out
+        with s.inbox_lock():
+            meta = s.read()
+            state = s.effective_state(meta)
+            if state in TERMINAL or state in ("closing",):
+                raise BridgeError(f"session is {state}; start a new one")
+            resumed = not s.worker_alive(meta)
+            if resumed and not meta.get("worktree"):
+                raise BridgeError("session has no worktree")
+            s.post("message", text=message)
+            s.update(state="working")  # so agent_wait does not return before the worker picks it up
+            if resumed:
+                spawn_worker(cfg, s)
+    except LockTimeout as e:
+        raise BridgeError(f"the session's worker is busy shutting down; try again ({e})") from e
     _log(cfg, {"op": "agent_send", "session_id": s.id, "message": message[:500]})
     return {"status": "OK", "session_id": s.id, "queued": True, "worker_restarted": resumed,
             "next": "call agent_wait(session_id, since=<last next_since>)"}
@@ -279,14 +314,17 @@ def apply(cfg: Config, session_id: str, three_way: bool = False) -> dict:
     if not Path(wt.path).exists():
         raise BridgeError("the session's worktree no longer exists")
     top = Path(wt.repo_top)
-    patch = wt_mod.make_patch(wt)
+    patch, links = wt_mod.make_checked_patch(wt)
     files = wt_mod.patch_files(top, patch)
-    if not files:
+    if not files and not links:
         return {"status": "NO_CHANGES", "session_id": s.id}
     policy = PathPolicy(top, cfg["deny_paths"])
     bad = [f for f in files if policy.denied(f)]
     if bad:
         return {"status": "REJECTED", "error": f"patch touches denied paths: {', '.join(bad[:5])}"}
+    if links:
+        return {"status": "REJECTED", "error": "patch adds or changes symlinks or submodules, which can point "
+                f"outside the project: {', '.join(links[:5])}"}
     ok, msg = wt_mod.apply(top, patch, three_way=three_way)
     (s.dir / "last-apply.patch").write_bytes(patch)
     if ok:
@@ -306,15 +344,16 @@ def _stop_worker(s: Session, kind: str, wait_s: float = 15) -> None:
             if not s.worker_alive():
                 break
     meta = s.read()
-    if s.worker_alive(meta) or meta.get("worker_pid"):
-        for k in ("agent_pid", "worker_pid"):
+    if s.worker_alive(meta) or any(meta.get(k) for k in PID_KEYS):
+        for k in PID_KEYS:
             pid = meta.get(k)
-            if pid:
+            # after a crash the pids are old: never kill a stranger that has got one of them since
+            if pid and proc.pid_alive(int(pid), meta.get(f"{k}_started")):
                 try:
                     proc.kill_tree(int(pid))
                 except Exception:
                     pass
-        s.update(heartbeat_ts=None, worker_pid=None, agent_pid=None)
+        s.update(heartbeat_ts=None, **dict.fromkeys(PID_KEYS))
 
 
 def cancel(cfg: Config, session_id: str) -> dict:

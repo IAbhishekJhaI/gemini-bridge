@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -25,7 +26,12 @@ from gemini_bridge.store import Store, verify_chain
 
 def _rmtree(p: Path) -> None:
     def force(fn, path, _exc):          # git objects are read-only on Windows
-        os.chmod(path, 0o666)
+        for _ in range(50):             # a detached worker may still be exiting
+            try:
+                os.chmod(path, 0o666)
+                return fn(path)
+            except PermissionError:
+                time.sleep(0.1)
         fn(path)
     shutil.rmtree(p, onerror=force)
 

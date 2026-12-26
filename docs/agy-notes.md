@@ -7,6 +7,8 @@ hook payload shape, and internal tool names are not a guaranteed stable API.
 ## ACP transport (`agy acp`)
 
 - `agy acp` speaks Agent Client Protocol JSON-RPC 2.0 on stdio.
+- `session/load` streams the whole old conversation again (messages and completed tool calls, with their
+  original ids) before it answers; the worker ignores those updates (seen on 1.5.22).
 - `initialize` reports `loadSession: true`, image prompts, and session `resume` / `load` / `list` / `close`.
 - `session/new` returns the model list (`gemini-4-neon-{low,medium,high,xhigh}`, orchestrators, ...),
   modes (`default`, `accept-edits`, `auto`, `plan`), and a `thought_level` config option.
@@ -44,6 +46,7 @@ hook payload shape, and internal tool names are not a guaranteed stable API.
 - A repository's own `.agents/` folder is also loaded as a customisation root (rules, skills, hooks).
 - Without `--sandbox`, commands run unsandboxed. The bridge passes `--sandbox`; `git status` and
   standard build/test commands still work under it.
+- `edit_file` takes `Path`, `Target` (the text to replace, not a path) and `Replacement`.
 - Tool names observed: `write_file`, `edit_file`, `read_file`, `run_command`, `manage_task`,
   `search_web`, `ask_question`, `update_steps`, `define_subagent`, `invoke_subagent`,
   `manage_subagents`, `send_message`, `schedule`, `swarm`, `run_workflow`, `list_resources`,

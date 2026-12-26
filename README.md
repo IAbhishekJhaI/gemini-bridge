@@ -211,7 +211,7 @@ Other CLI utilities: `gemini-bridge profiles`, `gemini-bridge log` (verifies the
 - **Isolated git worktree:** Gemini works in its own copy on branch `gemini/<id>`, never in your working tree or index.
 - **Policy hook on every step:** Every read, write, command, and browser action passes a fail-closed `PreToolUse` hook before executing. If the hook errors, the step is denied.
 - **Files:** Only inside the worktree, never `.git` or anything in `deny_paths` (`.env*`, keys, credentials). `ui-test` may only write under `.gemini-bridge-artifacts/`.
-- **Commands:** Only allowlisted build/test/read-only git commands, one plain command at a time (no shell operators like `&&` or `|`, no `git push`, no package installs).
+- **Commands:** Only allowlisted build/test/read-only git commands, one plain command at a time (no shell operators like `&&` or `|`, no `git push`, no package installs). Commands can't name `deny_paths` files, and `ui-test` gets read-only commands only. Your `serve` command is checked against its own list.
 - **Browser:** Dedicated headless Chrome with a fresh profile (none of your logins or cookies) restricted to `allow_hosts` (`localhost` by default).
 - **Backstop (`strict: true`):** If any tool step completes without passing the hook, the session is cancelled and marked `failed`.
 - **Nothing lands automatically:** Changes only touch your working tree when you run `agent_apply`, and nothing is committed.
@@ -272,7 +272,8 @@ Keys under `"agent"`:
 | `max_sessions` | `2` | Max concurrent active sessions. |
 | `turn_timeout_s`, `session_timeout_s`, `idle_timeout_s` | `900`, `3600`, `900` | Timeouts in seconds. Idle workers exit and resume on `agent_send`. |
 | `wait_cap_s` | `120` | Max seconds a single `agent_wait` call waits (keep below `MCP_TOOL_TIMEOUT`). |
-| `allow_commands`, `deny_commands` | build/test/git-read; push/installs | Argv patterns (`*` at end = wildcard). `deny_commands` wins. Setting either replaces its default list. |
+| `allow_commands`, `deny_commands` | build/test/git-read; push/installs | Argv patterns (`*` at end = wildcard). `deny_commands` wins. Setting either replaces its default list. `ui-test` (any `write_scope: "artifacts"` profile) only gets the read-only ones. |
+| `allow_serve_commands` | common dev servers (`npm run *`, `npm start`, `pnpm dev`, `npx vite`, `uvicorn *`, ...) | What `serve` may run. Gemini itself can't run these unless they are also in `allow_commands`. Setting it replaces the default list. |
 | `allow_hosts` | `["localhost", "127.0.0.1", "[::1]"]` | Hosts the browser and fetches may reach. |
 | `link_dirs` | `["node_modules"]` | Directories linked from your workspace into each worktree so builds work without reinstalling. |
 | `browser`, `browser_headless`, `browser_executable` | `true`, `true`, `null` (auto) | Browser toggle, headless mode, custom Chrome/Chromium path. |
@@ -309,7 +310,9 @@ Sessions and worktrees live in `<state_dir>/agent/sessions/<id>/` and `<state_di
 - **"agent sessions need a git repository":** Initialize git (`git init`) and make at least one commit.
 - **Gemini doesn't see my latest changes:** Worktrees start from a commit (`HEAD` by default). Commit or stash first.
 - **A command Gemini needed was blocked:** Check the `denied` events from `agent_wait` / `agent_status`. If you trust the command, copy `agent.allow_commands` from `gemini-bridge config` into your user config and add it.
-- **Chrome not found:** Install Chrome/Chromium or set `agent.browser_executable` in your user config.
+- **"serve command refused":** Add your dev-server command to `agent.allow_serve_commands` (copy the default list from `gemini-bridge config` first).
+- **"another program already answers at ...":** Stop the server already using that port, or use another port. Otherwise Gemini would test that app instead of its own changes.
+- **Chrome not found:** Install Chrome/Chromium or set `agent.browser_executable` in your user config. `ui-test` sessions fail right away without it.
 - **Missing dependencies in the worktree:** Install dependencies in your main project first; directories listed in `agent.link_dirs` (default `node_modules`) are linked into each worktree.
 
 ---

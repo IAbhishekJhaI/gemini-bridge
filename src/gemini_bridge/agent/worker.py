@@ -1,4 +1,5 @@
-"""Detached worker that owns one agent session: `python -m gemini_bridge.agent.worker <state_dir> <id>`.
+"""Detached worker that owns one agent session:
+`python -m gemini_bridge.agent.worker <state_dir> <id> [<token>]`.
 
 It runs `agy acp` in the session's git worktree under a throwaway profile, with the bridge's
 PreToolUse policy hook installed, and talks to the outside world only through the session
@@ -11,6 +12,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -19,6 +21,7 @@ import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator
 
@@ -28,7 +31,7 @@ from ..store import Store
 from . import policy as policy_mod
 from .acp import AcpClient, AcpError
 from .browser import BrowserHost, find_chrome
-from .session import EventWriter, Session
+from .session import EventWriter, Session, pid_fields
 from .worktree import Worktree
 
 HEARTBEAT_S = 5
@@ -36,6 +39,10 @@ MSG_LIMIT = 20_000
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
 POLICED_KINDS = {"edit", "delete", "move", "execute", "fetch", "read", "search", "other"}
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+
+
+class StartupError(RuntimeError):
+    """Something the task depends on (dev server, browser) did not start; no quota was spent."""
 
 
 # --- helpers -------------------------------------------------------------------------------------
@@ -113,7 +120,9 @@ class DevServer:
         self.p: subprocess.Popen | None = None
 
     def start(self) -> None:
-        argv = shlex.split(self.cmd, posix=os.name != "nt")
+        argv = policy_mod.split_command(self.cmd)          # exactly what the policy checked
+        if not argv:
+            raise ValueError("could not parse the command")
         exe = shutil.which(argv[0], path=self.env.get("PATH")) or argv[0]
         kwargs: dict = {"start_new_session": True} if os.name != "nt" else {
             "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "CREATE_NO_WINDOW", 0)}
@@ -121,6 +130,24 @@ class DevServer:
         self.p = subprocess.Popen([exe, *argv[1:]], cwd=str(self.cwd), env=self.env,
                                   stdin=subprocess.DEVNULL, stdout=self._fh, stderr=subprocess.STDOUT,
                                   **kwargs)
+
+    @staticmethod
+    def port_in_use(url: str) -> bool:
+        """Whether something already answers at the url's port (it would pass for our server)."""
+        u = urlparse(url)
+        try:
+            socket.create_connection((u.hostname or "localhost", u.port or (443 if u.scheme == "https" else 80)),
+                                     timeout=1).close()
+            return True
+        except OSError:
+            return False
+
+    def exited_early(self, within_s: float = 1.5) -> int | None:
+        """Exit code if the command ends within `within_s`, else None."""
+        try:
+            return self.p.wait(timeout=within_s) if self.p else None
+        except subprocess.TimeoutExpired:
+            return None
 
     def wait_ready(self, url: str, timeout_s: float) -> tuple[bool, str]:
         deadline = time.monotonic() + timeout_s
@@ -153,8 +180,8 @@ class DevServer:
 # --- the worker ----------------------------------------------------------------------------------
 
 class Worker:
-    def __init__(self, state_dir: Path, session_id: str):
-        self.store_root = state_dir
+    def __init__(self, state_dir: Path, session_id: str, token: str | None = None):
+        self.token = token                 # proves the session is still ours (Session.update_as)
         self.s = Session(state_dir / "agent", session_id)
         self.meta = self.s.read()
         self.cfg = config_mod.load(self.meta["workspace"], self.meta.get("config_file"))
@@ -171,28 +198,47 @@ class Worker:
         self._buf: list[str] = []
         self._turn_text: list[str] = []
         self._tools: dict[str, dict] = {}
+        self._resuming = bool(self.meta.get("acp_session_id"))
+        self._hook_lock = threading.Lock()                # guards the hook log fields below
         self._hook_ids: set[str] = set()
-        self._hook_offset = 0
+        self._hook_offset = int(self.meta.get("hook_offset") or 0)     # bytes already reported
+        self._load_old_hook_ids()
+        # counted here, not in self.meta: several threads replace that with snapshots of any age
+        self._denied = int(self.meta.get("denied_count") or 0)
+        self._turns = int(self.meta.get("turns") or 0)
+        self._replaying = False            # session/load streams the old conversation again
         self._violation: str | None = None
         self._deferred: list[dict] = []
         self._subagent_live = False
         self._last_hook_ts = 0.0
         self._usage: dict = {}
         self._lock = threading.Lock()
+        self._hb: threading.Thread | None = None
+        self._down = False
         self.created_ts = float(self.meta.get("created_ts") or time.time())
 
     # --- bookkeeping ---------------------------------------------------------------------------
     def set_state(self, state: str, **extra) -> None:
+        with self.s.inbox_lock():       # agent_send checks the state and sets "working" in one step
+            self._set_state(state, **extra)
+
+    def _set_state(self, state: str, **extra) -> None:
         self.meta = self.s.update(state=state, **extra)
         self.ev.emit("state", state=state, **{k: v for k, v in extra.items() if k in ("error", "reason")})
+
+    def _set_idle(self) -> None:
+        """Idle, unless a message is already waiting: then stay "working" so agent_wait keeps waiting."""
+        with self.s.inbox_lock():
+            if not (self._deferred or self.s.has_mail()):
+                self._set_state("idle")
 
     def _heartbeat(self) -> None:
         while not self.stop.is_set():
             try:
-                fields = {"heartbeat_ts": time.time(), "worker_pid": os.getpid()}
+                fields = {"heartbeat_ts": time.time(), **pid_fields("worker_pid", os.getpid())}
                 if self._usage:
                     fields["usage"] = self._usage
-                self.s.update(**fields)
+                self.s.update_as(self.token, **fields)
             except Exception:
                 pass
             self.stop.wait(HEARTBEAT_S)
@@ -204,30 +250,65 @@ class Worker:
         if text:
             self.ev.emit("message", text=text[:MSG_LIMIT], truncated=len(text) > MSG_LIMIT)
 
-    def _drain_hook_log(self) -> None:
-        p = self.s.dir / "hook.jsonl"
-        if not p.exists():
+    def _load_old_hook_ids(self) -> None:
+        """Ids of the steps earlier workers of this session reported, in case agy replays them."""
+        try:
+            with open(self.s.dir / "hook.jsonl", "rb") as f:
+                old = f.read(self._hook_offset)
+        except FileNotFoundError:
             return
-        with open(p, encoding="utf-8") as f:
-            f.seek(self._hook_offset)
-            chunk = f.read()
-            self._hook_offset = f.tell()
-        for line in chunk.splitlines():
-            try:
-                h = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for h in self._hook_lines(old):
             if h.get("id"):
                 self._hook_ids.add(_bare_id(h["id"]))
-            self._last_hook_ts = time.monotonic()
-            if h.get("name") == "invoke_subagent" and h.get("decision") == "allow":
-                self._subagent_live = True
-            if h.get("decision") == "deny":
-                args = h.get("args") or {}
-                self.ev.emit("denied", tool=h.get("name"), reason=h.get("reason"),
-                             command=args.get("CommandLine"),
-                             paths=policy_mod.Policy.paths_in(args)[:3])
-                self.meta = self.s.update(denied_count=int(self.meta.get("denied_count", 0)) + 1)
+
+    @staticmethod
+    def _hook_lines(data: bytes) -> list[dict]:
+        out = []
+        for line in data.splitlines():
+            try:
+                h = json.loads(line.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(h, dict):
+                out.append(h)
+        return out
+
+    def _drain_hook_log(self) -> None:
+        """Report hook decisions logged since the last call. Runs on the reader and main threads."""
+        with self._hook_lock:
+            try:
+                with open(self.s.dir / "hook.jsonl", "rb") as f:
+                    f.seek(self._hook_offset)
+                    data = f.read()
+            except FileNotFoundError:
+                return
+            data = data[:data.rfind(b"\n") + 1]        # a half-written last line waits for the next call
+            if not data:
+                return
+            for h in self._hook_lines(data):
+                if h.get("id"):
+                    self._hook_ids.add(_bare_id(h["id"]))
+                self._last_hook_ts = time.monotonic()
+                if h.get("name") == "invoke_subagent" and h.get("decision") == "allow":
+                    self._subagent_live = True
+                if h.get("decision") == "deny":
+                    args = h.get("args") if isinstance(h.get("args"), dict) else {}
+                    self.ev.emit("denied", tool=h.get("name"), reason=h.get("reason"),
+                                 command=args.get("CommandLine"),
+                                 paths=policy_mod.Policy.paths_in(args, text_edit=h.get("name") == "edit_file")[:3])
+                    self._denied += 1
+            self._hook_offset += len(data)
+            self.meta = self.s.update(hook_offset=self._hook_offset, denied_count=self._denied)
+
+    def _hook_saw(self, tool_id) -> bool:
+        """Whether the policy hook logged this step; looks twice in case its line is just landing."""
+        for wait_s in (0, 0.05):
+            time.sleep(wait_s)
+            self._drain_hook_log()
+            with self._hook_lock:
+                if _bare_id(tool_id) in self._hook_ids:
+                    return True
+        return False
 
     # --- ACP callbacks (reader thread) -------------------------------------------------------------
     def on_request(self, method: str, params: dict):
@@ -239,24 +320,15 @@ class Worker:
             opts = params.get("options") or []
             pick = next((o for o in opts if o.get("kind") in want), None)
             if tc.get("toolCallId"):
-                self._hook_ids.add(_bare_id(tc["toolCallId"]))
+                with self._hook_lock:
+                    self._hook_ids.add(_bare_id(tc["toolCallId"]))
             if decision == "deny":
                 self.ev.emit("denied", tool=tc.get("title"), reason=reason, via="acp")
             if pick is None:
                 return {"outcome": {"outcome": "cancelled"}}
             return {"outcome": {"outcome": "selected", "optionId": pick["optionId"]}}
-        if method in ("fs/read_text_file", "fs/write_text_file"):
-            pol = policy_mod.Policy.load(self.s.dir / "policy.json")
-            path = str(params.get("path") or "")
-            if method == "fs/read_text_file":
-                if pol.check_read([path])[0] != "allow":
-                    raise AcpError(f"read denied by bridge policy: {path}", -32602)
-                return {"content": Path(path).read_text(encoding="utf-8", errors="replace")}
-            if pol.check_write([path])[0] != "allow":
-                raise AcpError(f"write denied by bridge policy: {path}", -32602)
-            Path(path).parent.mkdir(parents=True, exist_ok=True)
-            Path(path).write_text(str(params.get("content", "")), encoding="utf-8")
-            return None
+        # fs/read_text_file and fs/write_text_file land here too: `initialize` does not offer them, and
+        # serving them would be a way to files that no hook sees
         raise AcpError(f"method not supported by gemini-bridge: {method}", -32601)
 
     def on_notification(self, method: str, params: dict) -> None:
@@ -264,6 +336,8 @@ class Worker:
             return
         u = params.get("update") or {}
         kind = u.get("sessionUpdate")
+        if self._replaying and kind in ("agent_message_chunk", "tool_call", "tool_call_update", "plan"):
+            return                          # reported when it first happened
         if kind == "agent_message_chunk":
             c = u.get("content") or {}
             if c.get("type") == "text":
@@ -307,13 +381,11 @@ class Worker:
         exit_code = out.get("exit_code") if isinstance(out, dict) else None
         self.ev.emit("tool", id=rec["id"], title=title[:200], kind=rec.get("kind"),
                      status=rec.get("status"), command=raw.get("CommandLine"),
-                     paths=policy_mod.Policy.paths_in(raw)[:3], exit_code=exit_code,
+                     paths=policy_mod.Policy.paths_in(raw, text_edit=rec.get("kind") == "edit")[:3], exit_code=exit_code,
                      error=(err or None) and err[:500])
         # backstop: a completed tool step the policy hook never saw
-        time.sleep(0)       # let a racing hook line land
-        self._drain_hook_log()
         if rec.get("status") == "completed" and rec.get("kind") in POLICED_KINDS \
-                and _bare_id(rec["id"]) not in self._hook_ids and title != "Run update_steps":
+                and not self._hook_saw(rec["id"]):
             self.ev.emit("violation", tool=title[:200], kind=rec.get("kind"),
                          reason="tool ran without passing the bridge policy hook")
             if self.ag.get("strict", True):
@@ -344,7 +416,7 @@ class Worker:
                                 stderr_path=self.s.dir / "agy-stderr.log",
                                 wire_log=self.s.dir / "wire.log" if self.ag.get("wire_log") else None)
         self.client.start()
-        self.meta = self.s.update(agent_pid=self.client.pid)
+        self.meta = self.s.update(**pid_fields("agent_pid", self.client.pid))
         init = self.client.request("initialize", {
             "protocolVersion": 1,
             "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
@@ -354,6 +426,7 @@ class Worker:
         mcp_servers = [s for s in self.ag.get("mcp_servers", []) if isinstance(s, dict)]
         resume_id = self.meta.get("acp_session_id")
         if resume_id and caps.get("loadSession"):
+            self._replaying = True
             try:
                 self.client.request("session/load", {"sessionId": resume_id, "cwd": str(self.wt.cwd),
                                                      "mcpServers": mcp_servers}, timeout=180)
@@ -361,6 +434,8 @@ class Worker:
                 self.ev.emit("resumed", acp_session_id=resume_id)
             except AcpError as e:
                 self.ev.emit("notice", text=f"could not resume the agy conversation ({e}); starting a new one")
+            finally:
+                self._replaying = False
         if not self.acp_sid:
             new = self.client.request("session/new", {"cwd": str(self.wt.cwd), "mcpServers": mcp_servers},
                                       timeout=180)
@@ -385,35 +460,53 @@ class Worker:
         self.meta = self.s.update(acp_session_id=self.acp_sid)
 
     def _start_server(self, env: dict) -> None:
+        """Run the `serve` command. Failing to is fatal, except when resuming: a failed session cannot
+        be continued, and the follow-up may not need the app."""
         serve, url = self.meta.get("serve"), self.meta.get("url")
         if not serve:
             return
+        ok, detail = self._try_serve(serve, url, env)
+        self.ev.emit("serve", ok=ok, url=url, detail=detail)
+        if not ok and not self._resuming:
+            raise StartupError(f"serve command {serve!r}: {detail}")
+
+    def _try_serve(self, serve: str, url: str | None, env: dict) -> tuple[bool, str]:
+        if url and DevServer.port_in_use(url):
+            return False, f"another program already answers at {url}; stop it or use a different port"
         self.server = DevServer(serve, self.wt.cwd, env, self.s.dir / "serve.log")
         try:
             self.server.start()
         except (OSError, ValueError) as e:
-            self.ev.emit("serve", ok=False, detail=f"could not start {serve!r}: {e}")
-            return
+            return False, f"could not start: {e}"
+        self.meta = self.s.update(**pid_fields("serve_pid", self.server.p.pid))
         if url:
-            ok, detail = self.server.wait_ready(url, self.ag["serve_ready_timeout_s"])
-            self.ev.emit("serve", ok=ok, url=url, detail=detail)
-        else:
-            self.ev.emit("serve", ok=True, detail="started (no url to check)")
+            return self.server.wait_ready(url, self.ag["serve_ready_timeout_s"])
+        code = self.server.exited_early()
+        if code is not None:
+            return False, f"exited at once with code {code}; see serve.log in the session dir"
+        return True, "started (no url to check)"
 
     def _start_browser(self) -> None:
-        """Isolated, loopback-only Chrome for agy's browser agent (only when it may be needed)."""
-        wants = self.profile.options.get("write_scope") == "artifacts" or bool(self.meta.get("url"))
+        """Isolated Chrome for agy's browser agent (only when it may be needed). Failing to start it
+        is fatal only for profiles that are all about the browser."""
+        needs = bool(self.profile.options.get("browser_first"))
+        wants = needs or self.profile.options.get("write_scope") == "artifacts" or bool(self.meta.get("url"))
         if not (self._browser_enabled and wants):
             return
         exe = find_chrome(self.ag.get("browser_executable"))
-        if not exe:
-            self.ev.emit("browser", ok=False, detail="Chrome not found; set agent.browser_executable")
-            return
-        self.chrome = BrowserHost(exe, self.s.home, self.ag["allow_hosts"],
-                                  headless=bool(self.ag.get("browser_headless", True)),
-                                  log=self.s.dir / "chrome.log")
-        ok, detail = self.chrome.start()
+        if exe:
+            self.chrome = BrowserHost(exe, self.s.home, self.ag["allow_hosts"],
+                                      headless=bool(self.ag.get("browser_headless", True)),
+                                      log=self.s.dir / "chrome.log")
+            try:
+                ok, detail = self.chrome.start(on_spawn=lambda pid: self.s.update(**pid_fields("chrome_pid", pid)))
+            except OSError as e:
+                ok, detail = False, f"could not start Chrome: {e}"
+        else:
+            ok, detail = False, "Chrome not found; set agent.browser_executable"
         self.ev.emit("browser", ok=ok, detail=detail)
+        if not ok and needs and not self._resuming:
+            raise StartupError(detail)
 
     def _harvest(self) -> None:
         """Copy screenshots and other artefacts into the session's artifacts/ folder."""
@@ -433,9 +526,13 @@ class Worker:
                     continue
                 if p.stat().st_mtime < self.created_ts - 5:
                     continue
-                dst = self.s.artifacts / (p.name if src == sources[0] else f"browser-{p.name}")
-                if dst.exists() and dst.stat().st_size == p.stat().st_size:
-                    continue
+                # sub/a.png -> sub__a.png: a flat list, without same-named files replacing each other
+                name = "__".join(p.relative_to(src).parts)
+                dst = self.s.artifacts / (name if src == sources[0] else f"browser-{name}")
+                if dst.exists():
+                    a, b = dst.stat(), p.stat()           # copy2 keeps the modification time
+                    if a.st_size == b.st_size and abs(a.st_mtime - b.st_mtime) < 0.01:
+                        continue
                 try:
                     shutil.copy2(p, dst)
                     new.append(dst.name)
@@ -488,34 +585,38 @@ class Worker:
         self._harvest()
         err = result.get("err")
         stop = (result.get("res") or {}).get("stopReason") if not err else None
-        self.ev.emit("turn_end", stop_reason=stop or cancelled_by or "error",
-                     error=str(err) if err else None)
-        self.meta = self.s.update(turns=int(self.meta.get("turns", 0)) + 1, last_stop_reason=stop)
+
+        def end(kind: str = "turn_end") -> None:
+            """subturn_end when the bridge itself prompts again; turn_end once the turn is really over."""
+            self.ev.emit(kind, stop_reason=stop or cancelled_by or "error", error=str(err) if err else None)
+            if kind == "turn_end":
+                self._turns += 1
+                self.meta = self.s.update(turns=self._turns, last_stop_reason=stop)
+
+        def fail(state: str, **extra) -> None:
+            end()
+            self.set_state(state, **extra)
+            self.stop.set()
+
         if cancelled_by == "violation":
-            self.set_state("failed", error=self._violation)
-            self.stop.set()
-            return
+            return fail("failed", error=self._violation)
         if cancelled_by in ("turn_timeout", "session_timeout"):
-            self.set_state("timed_out", reason=cancelled_by)
-            self.stop.set()
-            return
+            return fail("timed_out", reason=cancelled_by)
         if cancelled_by in ("cancel", "close"):
-            self.set_state("cancelled" if cancelled_by == "cancel" else "closing", reason=cancelled_by)
-            self.stop.set()
-            return
+            return fail("cancelled" if cancelled_by == "cancel" else "closing", reason=cancelled_by)
         if err:
-            self.set_state("failed", error=str(err))
-            self.stop.set()
-            return
+            return fail("failed", error=str(err))
         if self._subagent_live and stop == "end_turn":
             # agy's browser agent runs asynchronously: the turn can end while it is still working.
             # Wait until its tool steps go quiet, then ask the main agent to collect the result.
             self._subagent_live = False
-            if self._wait_subagent_quiet():
-                self._run_turn("Your browser subagent has finished or gone quiet. Collect its result "
-                               "(its messages, or manage_subagents), finish the task, and end with the "
-                               "final report as a single ```json block.", retry_report=retry_report)
-                return
+            if not self._wait_subagent_quiet():
+                return end()                             # cancelled or closed; the state is already set
+            end("subturn_end")
+            return self._run_turn(
+                "Your browser subagent has finished or gone quiet. Collect its result "
+                "(its messages, or manage_subagents), finish the task, and end with the "
+                "final report as a single ```json block.", retry_report=retry_report)
         final = "".join(self._turn_text)
         report, rerr = extract_report(final, self.profile.schema)
         if report is not None:
@@ -523,15 +624,16 @@ class Worker:
             self.meta = self.s.update(report=report, report_error=None)
         elif retry_report and stop == "end_turn" and self.profile.schema is not None:
             self.ev.emit("notice", text=f"final report missing or invalid ({rerr}); asking once to fix it")
+            end("subturn_end")
             schema = json.dumps(self.profile.schema, indent=2)
-            self._run_turn("Your final report is missing or does not match the schema "
-                           f"({rerr}). Reply with only the report, as a single ```json fenced block "
-                           f"matching this JSON Schema exactly:\n{schema}", retry_report=False)
-            return
+            return self._run_turn("Your final report is missing or does not match the schema "
+                                  f"({rerr}). Reply with only the report, as a single ```json fenced block "
+                                  f"matching this JSON Schema exactly:\n{schema}", retry_report=False)
         else:
             self.ev.emit("report_invalid", error=rerr)
             self.meta = self.s.update(report_error=rerr)
-        self.set_state("idle")
+        end()
+        self._set_idle()
 
     def _wait_subagent_quiet(self, quiet_s: float = 20, cap_s: float = 900) -> bool:
         """True once no tool step has passed the hook for `quiet_s`; False if cancelled/closed."""
@@ -562,8 +664,8 @@ class Worker:
         return time.time() - self.created_ts > self.ag["session_timeout_s"]
 
     def run(self) -> int:
-        hb = threading.Thread(target=self._heartbeat, name="heartbeat", daemon=True)
-        hb.start()
+        self._hb = threading.Thread(target=self._heartbeat, name="heartbeat", daemon=True)
+        self._hb.start()
         rc = 0
         try:
             env = self._prepare_profile()
@@ -579,10 +681,10 @@ class Worker:
                 if self._session_expired():
                     self.set_state("timed_out", reason="session_timeout")
                     break
-                items = self._deferred + self.s.take_inbox()
-                self._deferred = []
+                self._deferred += self.s.take_inbox()
                 handled = False
-                for item in items:
+                while self._deferred:
+                    item = self._deferred.pop(0)
                     k = item.get("kind")
                     if k in ("cancel", "close"):
                         self.set_state("cancelled" if k == "cancel" else "closing", reason=k)
@@ -599,7 +701,15 @@ class Worker:
                 if self.stop.is_set():
                     break
                 if time.monotonic() - idle_since > self.ag["idle_timeout_s"]:
-                    self.ev.emit("notice", text="worker stopped after being idle; agent_send resumes the session")
+                    # last look at the inbox and shutdown under one lock: agent_send either posts before
+                    # it (and is seen here) or waits, finds no worker, and starts a new one
+                    with self.s.inbox_lock():
+                        self._deferred = self.s.take_inbox()
+                        if self._deferred:
+                            continue
+                        self.ev.emit("notice", text="worker stopped after being idle; "
+                                                    "agent_send resumes the session")
+                        self._shutdown()
                     break
                 self.stop.wait(0.5)
         except Exception as e:  # noqa: BLE001 - always leave a readable state behind
@@ -611,21 +721,7 @@ class Worker:
             except Exception:
                 pass
         finally:
-            self.stop.set()
-            if self.client:
-                self.client.kill()
-            if self.server:
-                self.server.stop()
-            if self.chrome:
-                self.chrome.stop()
-            try:
-                self._harvest()
-            except Exception:
-                pass
-            try:
-                self.s.update(heartbeat_ts=None, worker_pid=None, agent_pid=None)
-            except Exception:
-                pass
+            self._shutdown()
             try:
                 Store(self.cfg.state_dir).log({"op": "agent_worker_exit", "session_id": self.s.id,
                                                "state": self.s.read().get("state"), "rc": rc})
@@ -633,13 +729,34 @@ class Worker:
                 pass
         return rc
 
+    def _shutdown(self) -> None:
+        """Stop everything this worker started, then mark the session as having no worker."""
+        if self._down:
+            return
+        self._down = True
+        self.stop.set()
+        if self._hb:
+            self._hb.join(timeout=35)       # or it could write one more heartbeat after the last update
+
+        def clear() -> None:
+            self.s.update_as(self.token, heartbeat_ts=None, worker_pid=None, agent_pid=None,
+                             chrome_pid=None, serve_pid=None)
+
+        for step in (self.client and self.client.kill, self.server and self.server.stop,
+                     self.chrome and self.chrome.stop, self._harvest, clear):
+            try:
+                if step:
+                    step()
+            except Exception:       # one failure must not leave the rest running
+                traceback.print_exc()                      # to worker.log
+
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2:
-        print("usage: python -m gemini_bridge.agent.worker <state_dir> <session_id>", file=sys.stderr)
+    if len(argv) not in (2, 3):
+        print("usage: python -m gemini_bridge.agent.worker <state_dir> <session_id> [<token>]", file=sys.stderr)
         return 2
-    return Worker(Path(argv[0]), argv[1]).run()
+    return Worker(Path(argv[0]), *argv[1:]).run()
 
 
 if __name__ == "__main__":

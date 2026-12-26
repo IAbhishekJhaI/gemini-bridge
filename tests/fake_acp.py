@@ -175,6 +175,11 @@ def main():
         elif method in ("session/new", "session/load"):
             sid = params.get("sessionId") or str(uuid.uuid4())
             SESSIONS[sid] = params.get("cwd") or os.getcwd()
+            if method == "session/load":         # like agy, stream the old conversation again first
+                notify(sid, {"sessionUpdate": "tool_call", "toolCallId": "call_replayed", "kind": "edit",
+                             "title": "REPLAYED step", "status": "completed", "rawInput": {}})
+                notify(sid, {"sessionUpdate": "agent_message_chunk",
+                             "content": {"type": "text", "text": "REPLAYED message"}})
             result = {"sessionId": sid, "models": {"availableModels": [{"modelId": "gemini-4-neon-high"},
                                                                         {"modelId": "gemini-4-neon-low"}],
                                                     "currentModelId": "gemini-4-neon-high"}}

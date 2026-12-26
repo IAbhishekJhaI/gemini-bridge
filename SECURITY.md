@@ -14,13 +14,21 @@ This document describes the exact boundaries enforced and what the bridge does *
   (matcher `*`) in the session's throwaway profile. It runs before every step of the agent and of
   its subagents, and fails closed (any error, missing policy, or malformed payload returns `deny`):
   - file reads and writes only inside the worktree (symlinks resolved), never `.git` or anything in
-    `deny_paths`; `ui-test` sessions may only write under `.gemini-bridge-artifacts/`;
+    `deny_paths`; `ui-test` sessions may only write under `.gemini-bridge-artifacts/` and only run
+    read-only commands, whatever `allow_commands` says;
   - commands only from `allow_commands`, one plain command at a time: no shell operators, no
-    path-qualified programs, `deny_commands` wins (push, remote/config changes, installs, ...);
+    path-qualified programs, `deny_commands` wins (push, remote/config changes, installs, ...).
+    Arguments may not name `.git` or `deny_paths` files or leave the worktree, and options that turn
+    a read-only program into one that writes or executes (`git --output`, `git grep -O`, `rg --pre`,
+    ...) are refused;
   - no web search, subagents, swarms, workflows, or schedules by default (configurable). The one
     exception is `agy`'s built-in browser subagent;
   - browser navigation and fetches only to `allow_hosts` (loopback by default); unknown tools denied.
   ACP `session/request_permission` (raised for commands) is answered by the same policy.
+- **The `serve` command is checked too.** It runs outside `agy`, so `agent_start` holds it to the same
+  rules, against its own list (`allow_serve_commands`), before creating anything.
+- **No links in applied patches.** `agent_apply` refuses a patch that adds or changes a symlink or
+  submodule.
 - **Fail closed on unpoliced steps.** If `agy` reports a completed tool step that the hook never saw,
   the session is cancelled and marked `failed` (`strict: true` by default).
 - **Throwaway profile and minimal environment.** Each session runs with a temporary `HOME` /
@@ -29,7 +37,7 @@ This document describes the exact boundaries enforced and what the bridge does *
   passed unless you explicitly list variables in `agent.env_passthrough`.
 - **Sandboxed browser.** The browser agent drives a Chrome instance started by the bridge, with a
   fresh profile (no cookies, logins, or extensions), headless by default, and network restricted to
-  loopback via a dead proxy (`127.0.0.1:9`) and host-resolver rules.
+  `allow_hosts` (loopback by default) via a dead proxy (`127.0.0.1:9`) and host-resolver rules.
 - **Untrusted content is marked.** Attached files are validated against `PathPolicy` (inside the
   workspace, regular text files only, `deny_paths` refused/omitted) and wrapped in tags carrying a
   random per-session nonce.
@@ -47,6 +55,9 @@ This document describes the exact boundaries enforced and what the bridge does *
   your user's privileges. `agy`'s `--sandbox`, the minimal environment (no tokens), and the throwaway
   profile limit the blast radius, but the command allowlist is not an OS sandbox. Only use
   gemini-bridge on repositories you trust, and keep `allow_commands` short.
+- **Committed secrets stay readable.** Commands cannot name a `deny_paths` file, but `git log -p`,
+  `git show`, `git grep` or `rg` over the whole tree can still show the contents of one that is
+  committed. Keep secrets out of git.
 - **Linked dependency folders are shared.** `link_dirs` (default `node_modules`) are linked from your
   workspace into the worktree. Direct tool writes through them are denied by the policy, but a build
   script run by an allowlisted command could still modify them.
