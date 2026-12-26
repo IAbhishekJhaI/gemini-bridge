@@ -22,9 +22,7 @@ from pathlib import Path
 
 from jsonschema import Draft202012Validator
 
-from .. import config as config_mod, proc
-from ..adapters.agy import AgyAdapter
-from ..adapters.base import parse_json_response
+from .. import config as config_mod, env as env_mod, proc
 from ..profiles import load_profile
 from ..store import Store
 from . import policy as policy_mod
@@ -47,6 +45,22 @@ def _bare_id(tool_id) -> str:
     return str(tool_id).rsplit(":", 1)[-1]
 
 
+_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.S)
+
+
+def _parse_json_object(text: str) -> tuple[dict | None, str | None]:
+    t = text.strip()
+    if m := _FENCE.match(t):
+        t = m.group(1)
+    try:
+        obj = json.loads(t)
+    except json.JSONDecodeError as e:
+        return None, f"response is not JSON: {e}"
+    if not isinstance(obj, dict):
+        return None, "response JSON is not an object"
+    return obj, None
+
+
 def extract_report(text: str, schema: dict | None) -> tuple[dict | None, str | None]:
     """The last ```json block of the final message, validated against the profile schema."""
     if schema is None:
@@ -56,7 +70,7 @@ def extract_report(text: str, schema: dict | None) -> tuple[dict | None, str | N
     candidates = list(reversed(blocks)) or [text or ""]
     last_err = "no ```json report block in the final message"
     for c in candidates:
-        obj, err = parse_json_response(c)
+        obj, err = _parse_json_object(c)
         if obj is None:
             last_err = err or last_err
             continue
@@ -318,11 +332,8 @@ class Worker:
         self._browser_enabled = pol.browser
         (self.s.dir / "policy.json").write_text(pol.to_json(), encoding="utf-8")
         install_hook(home, self.s.dir)
-        adapter = AgyAdapter({"command": self.ag["command"], "minimal_env": True, "fresh_profile": True,
-                              "env_passthrough": self.ag["env_passthrough"],
-                              "copy_from_home": self.ag["copy_from_home"]}, [], [])
-        adapter._seed_home(home)
-        return adapter.build_env(home)
+        env_mod.seed_home(home, self.ag["copy_from_home"])
+        return env_mod.build_env(home, env_passthrough=self.ag["env_passthrough"])
 
     def _connect(self, env: dict) -> None:
         cmd = [*self.ag["command"], "acp", "--disable-telemetry"]

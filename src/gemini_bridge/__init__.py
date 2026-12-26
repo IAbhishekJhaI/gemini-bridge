@@ -1,4 +1,4 @@
-"""gemini-bridge: read-only second opinions from Gemini for Claude Code and other MCP clients."""
+"""gemini-bridge: delegated Antigravity (Gemini) agent sessions in git worktrees for MCP clients."""
 
 __version__ = "0.2.0"
 

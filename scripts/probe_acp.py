@@ -29,9 +29,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from gemini_bridge.adapters.agy import AgyAdapter  # noqa: E402
+from gemini_bridge import env as env_mod  # noqa: E402
 from gemini_bridge.agent.acp import AcpClient, AcpError  # noqa: E402
-from gemini_bridge.config import ADVISOR_DEFAULTS  # noqa: E402
 
 PAGE = "<!doctype html><title>Probe</title><h1>Probe heading 7341</h1><button id=go>Go</button>\n"
 
@@ -78,15 +77,14 @@ def main() -> int:
     git(repo, "-c", "user.email=p@p", "-c", "user.name=p", "add", "-A")
     git(repo, "-c", "user.email=p@p", "-c", "user.name=p", "commit", "-qm", "init")
 
-    adapter = AgyAdapter(dict(ADVISOR_DEFAULTS), [], [])
     if a.variant == "real":
-        env = adapter.build_env(home)     # minimal env, but keep the real profile below
+        env = env_mod.build_env(home)     # minimal env, but keep the real profile below
         import os
         for k in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
             if k in os.environ:
                 env[k] = os.environ[k]
     else:
-        env = adapter.build_env(home)
+        env = env_mod.build_env(home)
     cmd = ["agy", "acp", "--disable-telemetry"]
     sess = base / "session"
     if a.hook:

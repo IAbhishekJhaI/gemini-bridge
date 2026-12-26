@@ -34,8 +34,7 @@ DIFF_BUDGET = 60_000
 def _require(cfg: Config) -> dict:
     ag = cfg["agent"]
     if not ag.get("enabled"):
-        raise BridgeError('agent mode is off: set "agent": {"enabled": true} in the user config '
-                          "(a project file cannot enable it)")
+        raise BridgeError('agent mode is disabled in your user config ("agent.enabled": false)')
     return ag
 
 

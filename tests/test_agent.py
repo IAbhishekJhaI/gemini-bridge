@@ -162,8 +162,7 @@ class AgentBase(Base):
     def write_user_cfg(self, **agent):
         a = {"enabled": True, "command": [sys.executable, FAKE_ACP], "wait_cap_s": 5,
              "idle_timeout_s": 60, "turn_timeout_s": 60, "browser": False, **agent}
-        self.user_cfg.write_text(json.dumps({"advisors": {"gemini": {"command": [sys.executable, FAKE_ACP]}},
-                                             "state_dir": str(self.state), "agent": a}), encoding="utf-8")
+        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state), "agent": a}), encoding="utf-8")
 
     def setUp(self):
         super().setUp()
@@ -284,7 +283,7 @@ class AgentSessionTests(AgentBase):
         r = ops.cancel(cfg, sid)
         self.assertEqual(r["state"], "cancelled")
 
-    def test_advisor_error_fails_session(self):
+    def test_acp_error_fails_session(self):
         cfg = self.cfg()
         sid = ops.start(cfg, task="FAKE_ERROR", profile="agent")["session_id"]
         res = self.settle(sid)
@@ -313,13 +312,17 @@ class AgentSessionTests(AgentBase):
 
 
 class AgentGatingTests(AgentBase):
-    def test_disabled_by_default(self):
+    def test_enabled_by_default_and_can_be_disabled(self):
         self.user_cfg.write_text(json.dumps({"state_dir": str(self.state)}), encoding="utf-8")
+        self.assertTrue(self.cfg()["agent"]["enabled"])
+        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state), "agent": {"enabled": False}}),
+                                 encoding="utf-8")
         with self.assertRaises(BridgeError):
             ops.start(self.cfg(), task="x")
 
     def test_project_file_cannot_enable_or_loosen(self):
-        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state)}), encoding="utf-8")
+        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state), "agent": {"enabled": False}}),
+                                 encoding="utf-8")
         (self.ws / ".gemini-bridge.json").write_text(json.dumps(
             {"agent": {"enabled": True, "allow_commands": ["*"]}}), encoding="utf-8")
         cfg = self.cfg()
@@ -338,10 +341,10 @@ class AgentGatingTests(AgentBase):
         self.assertEqual(first["status"], "OK")
         self.assertEqual(ops.start(cfg, task="x", profile="agent")["status"], "BUSY")
 
-    def test_wrong_kind_and_workspace(self):
+    def test_wrong_profile_and_workspace(self):
         cfg = self.cfg()
         with self.assertRaises(BridgeError):
-            ops.start(cfg, task="x", profile="ask")
+            ops.start(cfg, task="x", profile="nonexistent")
         sid = ops.start(cfg, task="FAKE_WRITE=a:1", profile="agent")["session_id"]
         other = self.tmp / "other"
         other.mkdir()
@@ -364,9 +367,10 @@ class AgentGatingTests(AgentBase):
             self.assertTrue(mcp_server.register_agent_tools(srv))
             names = {t.name for t in anyio.run(srv.list_tools)}
             self.assertTrue({"agent_start", "agent_wait", "agent_diff", "agent_apply"} <= names)
-            r = anyio.run(lambda: mcp_server.agent_start("x", profile="ask"))
+            r = anyio.run(lambda: mcp_server.agent_start("x", profile="nonexistent"))
             self.assertEqual(r["status"], "REJECTED")
-        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state)}), encoding="utf-8")
+        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state), "agent": {"enabled": False}}),
+                                 encoding="utf-8")
         with mock.patch.dict(os.environ, env):
             self.assertFalse(mcp_server.register_agent_tools(FastMCP("t2")))
 

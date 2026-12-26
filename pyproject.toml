@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gemini-bridge"
 version = "0.2.0"
-description = "Second opinions from Gemini, and delegated Antigravity agent sessions, for Claude Code (or any MCP client)."
+description = "Delegated Antigravity (Gemini) agent sessions in isolated git worktrees for Claude Code and other MCP clients."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
@@ -13,7 +13,7 @@ dependencies = [
     "mcp>=1.20,<2",
     "jsonschema>=4.18",
 ]
-keywords = ["mcp", "claude-code", "gemini", "antigravity", "code-review", "second-opinion"]
+keywords = ["mcp", "claude-code", "gemini", "antigravity", "acp", "agent", "worktree"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",

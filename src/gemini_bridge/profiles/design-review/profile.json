@@ -1,5 +1,0 @@
-{
-  "kind": "ask",
-  "description": "Architecture or design decision: a recommendation, the alternatives with their trade-offs, risks and open questions.",
-  "schema": "schema.json"
-}

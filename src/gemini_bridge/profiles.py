@@ -1,9 +1,9 @@
-"""Profiles: a prompt template plus an optional JSON Schema for the advisor's reply.
+"""Profiles: a prompt template plus an optional JSON Schema for the agent's final report.
 
 A profile is a directory holding:
-    profile.json   {"kind": "ask" | "review", "description": "...", "schema": "schema.json" | null}
-    prompt.md      template with {placeholders}
-    schema.json    optional; when present the reply is forced to and validated against it
+    profile.json   {"kind": "agent", "description": "...", "schema": "schema.json" | null, ...}
+    prompt.md      template with {placeholders} (must include {task} and {nonce})
+    schema.json    optional; when present the final report is validated against it
 
 Lookup order: user profiles (<config dir>/profiles), built-in profiles, then project profiles
 (<workspace>/.gemini-bridge/profiles). Project profiles come from the repository and so may
@@ -25,9 +25,9 @@ from . import BridgeError
 from .config import Config, config_dir
 
 NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-# kind -> placeholder it must contain. "agent" profiles drive a delegated, tool-using session
-# (see agent/); they carry a prompt and a final-report schema, never permission policy.
-KINDS = {"ask": "{question}", "review": "{diff}", "agent": "{task}"}
+# kind -> placeholder it must contain. Profiles carry a prompt and a final-report schema,
+# never permission policy (write_scope and browser can only tighten).
+KINDS = {"agent": "{task}"}
 _PLACEHOLDER = re.compile(r"\{([a-z_]+)\}")
 
 
@@ -64,7 +64,7 @@ def _load_dir(name: str, d, source: str) -> Profile:
         raise ProfileError(f"profile {name!r} ({source}) is missing {e.filename}") from e
     except json.JSONDecodeError as e:
         raise ProfileError(f"profile {name!r}: profile.json is not valid JSON ({e})") from e
-    kind = meta.get("kind", "ask")
+    kind = meta.get("kind", "agent")
     if kind not in KINDS:
         raise ProfileError(f"profile {name!r}: kind must be one of {sorted(KINDS)}")
     if KINDS[kind] not in template:

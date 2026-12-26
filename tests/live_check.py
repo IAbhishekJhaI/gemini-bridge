@@ -1,11 +1,11 @@
-"""Opt-in end-to-end check against the REAL advisor (needs agy installed and logged in;
+"""Opt-in end-to-end check against the REAL Antigravity CLI (needs agy installed and logged in;
 uses your quota; takes a few minutes).
 
     python tests/live_check.py
 
 Builds a throwaway git repo, starts `gemini-bridge mcp` over stdio exactly as an MCP client
-would, and calls: list_profiles, ask_gemini (with a file), ask_gemini (continuing the thread),
-review_changes (uncommitted change with a planted bug), and a refused outside-workspace path.
+would, and calls: list_profiles, agent_start, agent_wait, agent_diff, agent_apply, agent_close,
+and a refused non-local URL.
 """
 from __future__ import annotations
 
@@ -22,17 +22,9 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-BASE = '''def transfer(accounts, src, dst, amount):
-    if amount <= 0:
-        raise ValueError("amount must be positive")
-    if accounts[src] < amount:
-        raise ValueError("insufficient funds")
-    accounts[src] -= amount
-    accounts[dst] += amount
+BASE = '''def greet(name: str) -> str:
+    return f"Hello, {name}"
 '''
-BUGGY = BASE.replace('''    if accounts[src] < amount:
-        raise ValueError("insufficient funds")
-''', "")
 
 
 def git(repo: Path, *args: str) -> None:
@@ -47,35 +39,52 @@ def data(res) -> dict:
 async def main(repo: Path) -> dict:
     params = StdioServerParameters(command=sys.executable, args=["-m", "gemini_bridge", "mcp"],
                                    cwd=str(repo), env={**os.environ, "GEMINI_BRIDGE_WORKSPACE": str(repo)})
-    report = {}
+    report: dict = {}
     async with stdio_client(params) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
             report["tools"] = sorted(t.name for t in (await s.list_tools()).tools)
+            bad = data(await s.call_tool("agent_start", {
+                "task": "check remote site", "profile": "ui-test", "url": "https://example.com"}))
+            report["remote_url"] = bad["status"]
+
             t0 = time.monotonic()
-            a1 = data(await s.call_tool("ask_gemini", {
-                "question": "Is this transfer function safe to call concurrently from two threads? One paragraph.",
-                "files": ["bank.py"]}))
-            report["ask"] = {"status": a1["status"], "secs": round(time.monotonic() - t0),
-                             "thread_id": a1.get("thread_id"),
-                             "answer": ((a1.get("output") or {}).get("answer") or "")[:300]}
-            a2 = data(await s.call_tool("ask_gemini", {
-                "question": "What is the smallest fix for what you just described?",
-                "thread_id": a1.get("thread_id")}))
-            report["ask_followup"] = {"status": a2["status"], "round": a2.get("round"),
-                                      "answer": ((a2.get("output") or {}).get("answer") or "")[:300]}
-            (repo / "bank.py").write_text(BUGGY, encoding="utf-8")
-            rv = data(await s.call_tool("review_changes", {}))
-            out = rv.get("output") or {}
-            report["review"] = {"status": rv["status"], "verdict": out.get("verdict"),
-                                "findings": [(f["severity"], f["file"], f["line"], f["issue"][:120])
-                                             for f in out.get("findings", [])]}
-            bad = data(await s.call_tool("ask_gemini", {"question": "x", "files": [str(Path.home() / ".gitconfig")]}))
-            report["outside_path"] = bad["status"]
-    report["pass"] = (report["tools"] == ["ask_gemini", "get_thread", "list_profiles", "review_changes"]
-                      and report["ask"]["status"] == "OK" and report["ask_followup"]["round"] == 2
-                      and report["review"]["status"] == "OK" and report["review"]["verdict"] == "request_changes"
-                      and report["outside_path"] == "REJECTED")
+            started = data(await s.call_tool("agent_start", {
+                "task": "Add a farewell(name: str) -> str function to greet.py returning f'Bye, {name}'.",
+                "profile": "agent",
+            }))
+            report["start"] = {"status": started["status"], "session_id": started.get("session_id")}
+            sid = started["session_id"]
+            since = 0
+            waited = {}
+            while True:
+                waited = data(await s.call_tool("agent_wait", {"session_id": sid, "since": since}))
+                since = waited.get("next_since", since)
+                if waited.get("state") not in ("starting", "working"):
+                    break
+            report["wait"] = {"state": waited.get("state"), "secs": round(time.monotonic() - t0),
+                              "files_changed": waited.get("files_changed")}
+            diff = data(await s.call_tool("agent_diff", {"session_id": sid}))
+            report["diff"] = {"status": diff["status"], "files": diff.get("files")}
+            applied = data(await s.call_tool("agent_apply", {"session_id": sid}))
+            report["apply"] = {"status": applied["status"], "files": applied.get("files")}
+            closed = data(await s.call_tool("agent_close", {"session_id": sid}))
+            report["close"] = {"state": closed.get("state")}
+
+    expected_tools = [
+        "agent_apply", "agent_artifacts", "agent_cancel", "agent_close", "agent_diff",
+        "agent_list", "agent_send", "agent_start", "agent_status", "agent_wait", "list_profiles",
+    ]
+    report["pass"] = (
+        report["tools"] == expected_tools
+        and report["remote_url"] == "REJECTED"
+        and report["start"]["status"] == "OK"
+        and report["wait"]["state"] == "idle"
+        and report["diff"]["status"] == "OK"
+        and "greet.py" in (report["diff"]["files"] or [])
+        and report["apply"]["status"] == "OK"
+        and report["close"]["state"] == "closed"
+    )
     return report
 
 
@@ -85,7 +94,7 @@ if __name__ == "__main__":
         git(repo, "init", "-q")
         git(repo, "config", "user.email", "live@example.com")
         git(repo, "config", "user.name", "live")
-        (repo / "bank.py").write_text(BASE, encoding="utf-8")
+        (repo / "greet.py").write_text(BASE, encoding="utf-8")
         git(repo, "add", "-A")
         git(repo, "commit", "-qm", "base")
         rep = anyio.run(main, repo)

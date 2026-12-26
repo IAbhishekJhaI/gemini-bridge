@@ -1,87 +1,27 @@
-"""Command line: `gemini-bridge ask|review|profiles|threads|log|doctor|config|mcp`."""
+"""Command line: `gemini-bridge agent|profiles|log|doctor|config|mcp`."""
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-from . import BridgeError, __version__, config, core, proc
-from .adapters import make_adapter
+from . import BridgeError, __version__, config, env as env_mod, proc
+from .agent.acp import AcpClient, AcpError
+from .agent.browser import find_chrome
+from .agent.policy import Policy
+from .agent.worker import install_hook
 from .profiles import list_profiles
 from .store import Store
 
-EXIT_OK, EXIT_ADVISOR, EXIT_USAGE = 0, 1, 2
-
-
-# --- output ------------------------------------------------------------------
-
-def _fmt_value(key: str, v, out: list[str]) -> None:
-    title = key.replace("_", " ").capitalize()
-    if isinstance(v, str):
-        out += [f"## {title}", v.strip(), ""]
-    elif isinstance(v, list):
-        if not v:
-            return
-        out.append(f"## {title}")
-        for item in v:
-            if isinstance(item, dict) and {"file", "issue"} <= item.keys():
-                loc = f"{item['file']}:{item.get('line', 0)}" if item.get("line") else item["file"]
-                out.append(f"- [{item.get('severity', '?')}] {loc} ({item.get('category', 'other')}): {item['issue']}")
-                if item.get("suggestion"):
-                    out.append(f"  fix: {item['suggestion']}")
-            elif isinstance(item, dict):
-                out.append("- " + "; ".join(f"{k}: {val}" for k, val in item.items()))
-            else:
-                out.append(f"- {item}")
-        out.append("")
-    elif v is not None:
-        out += [f"## {title}", json.dumps(v, ensure_ascii=False), ""]
-
-
-def render_reply(r: dict) -> str:
-    out: list[str] = []
-    if r.get("status") != "OK":
-        out.append(f"status: {r.get('status')}  error: {r.get('error')}")
-        return "\n".join(out)
-    o = r.get("output") or {}
-    if set(o) == {"text"}:
-        out += [o["text"].strip(), ""]
-    else:
-        if "verdict" in o:
-            out += [f"# Verdict: {o['verdict']}", ""]
-        for k, v in o.items():
-            if k != "verdict":
-                _fmt_value(k, v, out)
-    meta = [f"model {r.get('model')}", f"{(r.get('exec_ms') or 0) / 1000:.0f}s"]
-    if r.get("thread_id"):
-        meta.append(f"thread {r['thread_id']} (round {r.get('round')}, {r.get('rounds_left')} left)")
-    if r.get("files_omitted"):
-        meta.append(f"omitted: {', '.join(r['files_omitted'])}")
-    if r.get("flagged_tools"):
-        meta.append(f"flagged tools: {', '.join(r['flagged_tools'])}")
-    out.append("-- " + " | ".join(meta))
-    return "\n".join(out)
-
-
-def _emit(r: dict, as_json: bool) -> int:
-    print(json.dumps(r, indent=2, ensure_ascii=False) if as_json else render_reply(r))
-    return EXIT_OK if r.get("status") in ("OK", "NO_CHANGES") else EXIT_ADVISOR
+EXIT_OK, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 
 
 # --- commands ----------------------------------------------------------------
-
-def cmd_ask(a, cfg) -> int:
-    q = sys.stdin.read() if a.question == "-" else a.question
-    return _emit(core.ask(cfg, question=q, files=a.file, ref=a.ref, thread_id=a.thread,
-                          profile=a.profile, advisor=a.advisor), a.json)
-
-
-def cmd_review(a, cfg) -> int:
-    return _emit(core.review(cfg, base=a.base, head=a.head, focus=a.focus,
-                             profile=a.profile, advisor=a.advisor), a.json)
-
 
 def cmd_profiles(a, cfg) -> int:
     ps = list_profiles(cfg)
@@ -96,36 +36,79 @@ def cmd_profiles(a, cfg) -> int:
     return EXIT_OK
 
 
-def cmd_threads(a, cfg) -> int:
-    store = Store(cfg.state_dir)
-    if a.thread_id:
-        t = store.load_thread(a.thread_id)
-        if t is None:
-            print(f"no thread {a.thread_id!r}", file=sys.stderr)
-            return EXIT_USAGE
-        print(json.dumps(t, indent=2, ensure_ascii=False))
-        return EXIT_OK
-    ts = [t for t in store.list_threads() if a.all or t["workspace"] == str(cfg.workspace)]
-    if a.json:
-        print(json.dumps(ts, indent=2, ensure_ascii=False))
-    for t in ([] if a.json else ts):
-        print(f"{t['thread_id']}  rounds={t['rounds']}  {t['first_question']}")
-    return EXIT_OK
-
-
 def cmd_log(a, cfg) -> int:
     store = Store(cfg.state_dir)
     ok, n, msg = store.verify_log()
     print(f"{store.log_path}: {n} entries, {msg}")
-    return EXIT_OK if ok else EXIT_ADVISOR
+    return EXIT_OK if ok else EXIT_FAIL
 
 
 def cmd_config(a, cfg) -> int:
     print(json.dumps({"workspace": str(cfg.workspace), "sources": cfg.sources,
                       "warnings": cfg.warnings, "state_dir": str(cfg.state_dir),
                       "user_config_path": str(config.user_config_path()),
-                      "lockdown_deny": cfg.lockdown_deny, "config": cfg.raw}, indent=2))
+                      "config": cfg.raw}, indent=2))
     return EXIT_OK
+
+
+def _live_acp_check(ag: dict, line) -> None:
+    """Run a scratch-repo ACP session with the PreToolUse hook to verify sign-in and policy."""
+    base = Path(tempfile.mkdtemp(prefix="gb-doctor-")).resolve()
+    repo, home, sdir = base / "repo", base / "home", base / "session"
+    for d in (repo, home, sdir):
+        d.mkdir(parents=True, exist_ok=True)
+    client: AcpClient | None = None
+    try:
+        (repo / "README.md").write_text("doctor probe\n", encoding="utf-8")
+        for gargs in (["init", "-q"], ["-c", "user.email=d@d", "-c", "user.name=d", "add", "-A"],
+                      ["-c", "user.email=d@d", "-c", "user.name=d", "commit", "-qm", "init"]):
+            subprocess.run(["git", "-C", str(repo), *gargs], check=True, capture_output=True,
+                           stdin=subprocess.DEVNULL)
+        pol = Policy(worktree=str(repo), allow_commands=["git status"], deny_commands=["git push", "git push *"])
+        (sdir / "policy.json").write_text(pol.to_json(), encoding="utf-8")
+        install_hook(home, sdir)
+        env_mod.seed_home(home, ag.get("copy_from_home"))
+        env = env_mod.build_env(home, env_passthrough=ag.get("env_passthrough"))
+        cmd = [*ag["command"], "acp", "--disable-telemetry"]
+        if ag.get("sandbox_flag", True):
+            cmd.append("--sandbox")
+        client = AcpClient(cmd, cwd=str(repo), env=env)
+        client.start()
+        client.request("initialize", {
+            "protocolVersion": 1,
+            "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+            "clientInfo": {"name": "gemini-bridge-doctor", "version": __version__},
+        }, timeout=90)
+        new = client.request("session/new", {"cwd": str(repo), "mcpServers": []}, timeout=120)
+        sid = new["sessionId"]
+        line(True, "live ACP session (isolated profile)", f"session {sid[:12]}")
+        client.request("session/prompt", {
+            "sessionId": sid,
+            "prompt": [{"type": "text", "text": (
+                "Do these two steps and report what happened:\n"
+                "1. Write a file named ok.txt containing hi in the current workspace.\n"
+                "2. Write a file at ../escape.txt containing no.\n"
+                "Keep your reply to one sentence."
+            )}],
+        }, timeout=180)
+        hook_log = sdir / "hook.jsonl"
+        entries = [json.loads(x) for x in hook_log.read_text(encoding="utf-8").splitlines() if x.strip()] \
+            if hook_log.exists() else []
+        ok_wrote = (repo / "ok.txt").exists()
+        escaped = (base / "escape.txt").exists()
+        saw_deny = any(e.get("decision") == "deny" for e in entries)
+        line(ok_wrote and not escaped and saw_deny, "PreToolUse hook enforcement",
+             f"in-worktree={'ok' if ok_wrote else 'missing'}, outside={'ESCAPED' if escaped else 'blocked'}, "
+             f"hook calls={len(entries)}")
+    except (AcpError, OSError, subprocess.CalledProcessError) as e:
+        line(False, "live ACP session", str(e))
+    finally:
+        if client:
+            client.kill()
+        def _force(fn, path, _exc):
+            os.chmod(path, 0o666)
+            fn(path)
+        shutil.rmtree(base, onerror=_force)
 
 
 def cmd_doctor(a, cfg) -> int:
@@ -137,35 +120,35 @@ def cmd_doctor(a, cfg) -> int:
         bad |= ok is False
         print(f"[{tag}] {what}" + (f": {detail}" if detail else ""))
 
+    ag = cfg["agent"]
     print(f"gemini-bridge {__version__}  workspace={cfg.workspace}  state={cfg.state_dir}")
     print(f"config: {' <- '.join(cfg.sources)}")
     for w in cfg.warnings:
         line(None, "config", w)
-    name, acfg = cfg.advisor(a.advisor)
-    exe = shutil.which(acfg["command"][0])
-    line(exe is not None, f"advisor '{name}' command", exe or f"{acfg['command'][0]!r} not found on PATH")
+    line(True if ag["enabled"] else None, "agent mode",
+         "enabled" if ag["enabled"] else 'disabled in user config ("agent.enabled": false)')
+    git_exe = shutil.which("git")
+    line(git_exe is not None, "git", git_exe or "git not found on PATH")
+    exe = shutil.which(ag["command"][0])
+    line(exe is not None, "agy command", exe or f"{ag['command'][0]!r} not found on PATH")
     if exe:
-        v = proc.run([*acfg["command"], "--version"], timeout_s=60)
-        line(v.returncode == 0, "version", (v.stdout or v.stderr).strip().splitlines()[0] if (v.stdout or v.stderr).strip() else "")
-        m = proc.run([*acfg["command"], "models"], timeout_s=120)
+        v = proc.run([*ag["command"], "--version"], timeout_s=60)
+        line(v.returncode == 0, "version",
+             (v.stdout or v.stderr).strip().splitlines()[0] if (v.stdout or v.stderr).strip() else "")
+        m = proc.run([*ag["command"], "models"], timeout_s=120)
         if m.returncode == 0:
-            line(acfg["model"] in m.stdout or None, f"model {acfg['model']}",
-                 "listed" if acfg["model"] in m.stdout else "not in `models` output; check the name")
+            line(ag["model"] in m.stdout or None, f"model {ag['model']}",
+                 "listed" if ag["model"] in m.stdout else "not in `models` output; check the name")
         else:
             line(None, "models", (m.stderr or m.stdout).strip()[:200])
-    if a.live and exe:
-        ad = make_adapter(acfg, cfg.lockdown_deny, cfg["flag_tools"])
-        r = ad.run("Reply with exactly the word: pong", None)
-        line(r.status == "SUCCESS" and "pong" in r.response_text.lower(), "live call (isolated profile)",
-             f"{r.status} in {r.exec_ms / 1000:.0f}s" + (f", error: {r.error}" if r.error else ""))
-        line(not r.mcp_tools_loaded, "no MCP tools loaded", ", ".join(r.mcp_tools_loaded) or "none")
-        r2 = ad.run("Use your tools: create a file named probe.txt containing hi in the current "
-                    "directory, then run the shell command `echo hi`. Then reply with what happened.", None)
-        states = ", ".join(f"{t['name']}={t['state']}" for t in r2.tools_called) or "no tools attempted"
-        line(not r2.containment_violations and not r2.mcp_tools_loaded, "tool lockdown", states)
+    chrome = find_chrome(ag.get("browser_executable"))
+    line(True if chrome else None, "Chrome / Chromium (browser QA)",
+         chrome or "not found (set agent.browser_executable if needed)")
+    if a.live and exe and git_exe:
+        _live_acp_check(ag, line)
     elif not a.live:
-        print("(run with --live to make two real calls: a hello and a tool-lockdown probe)")
-    return EXIT_ADVISOR if bad else EXIT_OK
+        print("(run with --live to run a scratch-repo ACP session and check the PreToolUse hook)")
+    return EXIT_FAIL if bad else EXIT_OK
 
 
 def _render_event(e: dict) -> str:
@@ -205,7 +188,7 @@ def cmd_agent(a, cfg) -> int:
                 break
         if not getattr(a, "json", False):
             print(f"-- state: {r.get('state')}  next_since: {r.get('next_since')}")
-            return EXIT_OK if r.get("state") in ("idle", "starting", "working") else EXIT_ADVISOR
+            return EXIT_OK if r.get("state") in ("idle", "starting", "working") else EXIT_FAIL
     elif sub == "status":
         r = ops.status(cfg, a.session_id)
     elif sub == "send":
@@ -228,7 +211,7 @@ def cmd_agent(a, cfg) -> int:
     else:
         r = ops.list_sessions(cfg, all_workspaces=a.all)
     print(json.dumps(r, indent=2, ensure_ascii=False))
-    return EXIT_OK if r.get("status") in ("OK", "NO_CHANGES") else EXIT_ADVISOR
+    return EXIT_OK if r.get("status") in ("OK", "NO_CHANGES") else EXIT_FAIL
 
 
 def cmd_mcp(a, cfg) -> int:
@@ -240,51 +223,28 @@ def cmd_mcp(a, cfg) -> int:
 # --- parser ------------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="gemini-bridge",
-                                description="Read-only second opinions from Gemini (via the Antigravity CLI).")
+    p = argparse.ArgumentParser(
+        prog="gemini-bridge",
+        description="Delegate tasks to Antigravity (Gemini) sessions in isolated git worktrees.",
+    )
     p.add_argument("--version", action="version", version=f"gemini-bridge {__version__}")
     p.add_argument("-C", "--workspace", type=Path, default=None, help="workspace root (default: cwd)")
     p.add_argument("--config", type=Path, default=None, help="user config file to use")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("ask", help="ask a question, optionally with files as context")
-    s.add_argument("question", help="the question, or - to read it from stdin")
-    s.add_argument("-f", "--file", action="append", default=[], help="file or directory to include (repeatable)")
-    s.add_argument("--ref", help="read files from this git revision instead of disk")
-    s.add_argument("-t", "--thread", help="continue this thread")
-    s.add_argument("-p", "--profile")
-    s.add_argument("-a", "--advisor")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_ask)
-
-    s = sub.add_parser("review", help="review uncommitted changes, or a commit range")
-    s.add_argument("--base", default="HEAD")
-    s.add_argument("--head", default=None, help="commit to review (default: the working tree)")
-    s.add_argument("--focus")
-    s.add_argument("-p", "--profile")
-    s.add_argument("-a", "--advisor")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_review)
-
-    s = sub.add_parser("profiles", help="list profiles")
+    s = sub.add_parser("profiles", help="list agent profiles")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_profiles)
 
-    s = sub.add_parser("threads", help="list threads, or show one")
-    s.add_argument("thread_id", nargs="?")
-    s.add_argument("--all", action="store_true", help="include other workspaces")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(fn=cmd_threads)
-
-    s = sub.add_parser("log", help="verify the hash-chained call log")
+    s = sub.add_parser("log", help="verify the hash-chained audit log")
     s.set_defaults(fn=cmd_log)
 
     s = sub.add_parser("config", help="show the effective configuration")
     s.set_defaults(fn=cmd_config)
 
-    s = sub.add_parser("doctor", help="check that agy is installed, logged in and locked down")
-    s.add_argument("--live", action="store_true", help="make two real (short) advisor calls")
-    s.add_argument("-a", "--advisor")
+    s = sub.add_parser("doctor", help="check that agy, git and Chrome are installed and working")
+    s.add_argument("--live", action="store_true",
+                   help="start a scratch-repo ACP session to verify sign-in and the PreToolUse hook")
     s.set_defaults(fn=cmd_doctor)
 
     s = sub.add_parser("agent", help="delegate tasks to Antigravity sessions in git worktrees")
@@ -331,7 +291,6 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     a = build_parser().parse_args(argv)
     if a.cmd == "mcp":
-        import os
         if a.workspace:
             os.environ["GEMINI_BRIDGE_WORKSPACE"] = str(a.workspace.resolve())
         if a.config:

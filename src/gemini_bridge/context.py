@@ -1,8 +1,7 @@
-"""Collect the material the advisor sees: files from the workspace, or a git diff.
+"""Collect workspace files and git diffs for delegated sessions under a path policy.
 
-The advisor has no file access of its own. Everything it gets is gathered here, under a
-path policy: inside the workspace only (after resolving symlinks), regular text files only,
-and never anything matching `deny_paths` (.git, .env*, keys, credentials...).
+Paths must stay inside the workspace (after resolving symlinks), only regular text files are read,
+and anything matching `deny_paths` (.git, .env*, keys, credentials...) is refused or omitted.
 """
 from __future__ import annotations
 

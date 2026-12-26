@@ -1,4 +1,4 @@
-"""Local state: conversation threads and a tamper-evident (hash-chained) call log."""
+"""Local state: atomic JSON writes, safe IDs, and a tamper-evident (hash-chained) audit log."""
 from __future__ import annotations
 
 import hashlib
@@ -114,39 +114,8 @@ def safe_id(s: str, what: str = "id") -> str:
 class Store:
     def __init__(self, root: Path):
         self.root = root
-        self.threads_dir = root / "threads"
         self.log_path = root / "log.jsonl"
-        self.advisor_lock_path = root / "advisor.lock"
 
-    # threads -------------------------------------------------------------
-    def threads_lock(self, timeout_s: float):
-        return file_lock(self.threads_dir / ".lock", timeout_s=timeout_s)
-
-    def _thread_path(self, thread_id: str) -> Path:
-        return self.threads_dir / f"{safe_id(thread_id, 'thread_id')}.json"
-
-    def load_thread(self, thread_id: str) -> dict | None:
-        p = self._thread_path(thread_id)
-        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
-
-    def save_thread(self, thread: dict) -> None:
-        atomic_write_json(self._thread_path(thread["thread_id"]), thread)
-
-    def list_threads(self) -> list[dict]:
-        if not self.threads_dir.exists():
-            return []
-        out = []
-        for p in sorted(self.threads_dir.glob("*.json")):
-            try:
-                t = json.loads(p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            out.append({"thread_id": t.get("thread_id"), "workspace": t.get("workspace"),
-                        "created": t.get("created"), "rounds": len(t.get("rounds", [])),
-                        "first_question": (t.get("rounds") or [{}])[0].get("question", "")[:100]})
-        return out
-
-    # log -----------------------------------------------------------------
     def log(self, record: dict) -> None:
         append_chained(self.log_path, record)
 

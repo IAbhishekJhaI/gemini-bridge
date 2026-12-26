@@ -1,4 +1,4 @@
-"""Offline test suite: uses tests/fake_agy.py instead of the real CLI.
+"""Offline test suite for shared infrastructure: config, env isolation, context, profiles, store, surfaces.
 
 Run:  python -m unittest discover -s tests -v
 """
@@ -9,9 +9,7 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -19,13 +17,10 @@ from unittest import mock
 
 import anyio
 
-from gemini_bridge import BridgeError, cli, config, core
-from gemini_bridge.adapters.agy import AgyAdapter
+from gemini_bridge import BridgeError, cli, config, env as env_mod
 from gemini_bridge.context import ContextError, PathPolicy, collect_diff, collect_files
 from gemini_bridge.profiles import ProfileError, load_profile, render
 from gemini_bridge.store import Store, verify_chain
-
-FAKE = str(Path(__file__).with_name("fake_agy.py"))
 
 
 def _rmtree(p: Path) -> None:
@@ -54,11 +49,8 @@ class Base(unittest.TestCase):
         self.user_cfg = self.tmp / "config.json"
         self.write_user_cfg()
 
-    def write_user_cfg(self, **advisor):
-        a = {"command": [sys.executable, FAKE], "model": "fake-model", "timeout_s": 20,
-             "kill_grace_s": 1, **advisor}
-        self.user_cfg.write_text(json.dumps({"advisors": {"gemini": a},
-                                             "state_dir": str(self.state)}), encoding="utf-8")
+    def write_user_cfg(self, **agent):
+        self.user_cfg.write_text(json.dumps({"state_dir": str(self.state), "agent": agent}), encoding="utf-8")
 
     def cfg(self, ws: Path | None = None):
         return config.load(ws or self.ws, self.user_cfg)
@@ -86,35 +78,57 @@ class Base(unittest.TestCase):
 # --- config ------------------------------------------------------------------
 
 class ConfigTests(Base):
-    def test_project_file_cannot_change_command_or_loosen_limits(self):
+    def test_project_file_cannot_change_agent_or_state_dir(self):
         (self.ws / ".gemini-bridge.json").write_text(json.dumps({
-            "advisors": {"gemini": {"command": ["evil.exe"]}},
-            "state_dir": "/tmp/elsewhere", "max_rounds": 99, "deny_paths": ["*.sqlite"],
-            "default_profile": "chat"}), encoding="utf-8")
+            "agent": {"command": ["evil.exe"], "allow_commands": ["*"]},
+            "state_dir": "/tmp/elsewhere", "deny_paths": ["*.sqlite"]}), encoding="utf-8")
         cfg = self.cfg()
-        self.assertEqual(cfg.advisor()[1]["command"], [sys.executable, FAKE])
+        self.assertEqual(cfg["agent"]["command"], ["agy"])
+        self.assertNotIn("*", cfg["agent"]["allow_commands"])
         self.assertEqual(cfg.state_dir, self.state)
-        self.assertEqual(cfg["max_rounds"], 10)
         self.assertIn("*.sqlite", cfg["deny_paths"])
         self.assertIn(".env*", cfg["deny_paths"])
-        self.assertEqual(cfg["default_profile"], "chat")
-        self.assertTrue(any("advisors" in w for w in cfg.warnings))
+        self.assertTrue(any("agent" in w for w in cfg.warnings))
+        self.assertTrue(any("state_dir" in w for w in cfg.warnings))
 
-    def test_project_can_tighten_rounds(self):
-        (self.ws / ".gemini-bridge.json").write_text('{"max_rounds": 2}', encoding="utf-8")
-        self.assertEqual(self.cfg()["max_rounds"], 2)
+    def test_legacy_keys_in_user_config_are_ignored(self):
+        self.user_cfg.write_text(json.dumps({
+            "advisors": {"gemini": {"model": "x"}}, "max_rounds": 5, "state_dir": str(self.state),
+        }), encoding="utf-8")
+        cfg = self.cfg()
+        self.assertEqual(cfg.state_dir, self.state)
+        self.assertTrue(cfg["agent"]["enabled"])
 
-    def test_lockdown_cannot_be_removed(self):
-        self.user_cfg.write_text(json.dumps({"extra_deny": ["foo(*)"], "lockdown_deny": [],
-                                             "state_dir": str(self.state)}), encoding="utf-8")
-        deny = self.cfg().lockdown_deny
-        for rule in config.LOCKDOWN_DENY:
-            self.assertIn(rule, deny)
-        self.assertIn("foo(*)", deny)
-
-    def test_unknown_advisor(self):
+    def test_invalid_agent_config_rejected(self):
+        self.user_cfg.write_text(json.dumps({"agent": "nope"}), encoding="utf-8")
         with self.assertRaises(BridgeError):
-            self.cfg().advisor("nope")
+            self.cfg()
+
+
+# --- env isolation -----------------------------------------------------------
+
+class EnvTests(Base):
+    def test_minimal_env_and_fresh_home(self):
+        home = self.tmp / "throwaway-home"
+        home.mkdir()
+        built = env_mod.build_env(home)
+        self.assertNotIn("SECRET_TOKEN", built)
+        self.assertNotIn("GEMINI_BRIDGE_CONFIG_DIR", built)
+        self.assertEqual(built["HOME"], str(home))
+        self.assertEqual(built["USERPROFILE"], str(home))
+
+    def test_env_passthrough(self):
+        home = self.tmp / "throwaway-home"
+        home.mkdir()
+        built = env_mod.build_env(home, env_passthrough=["SECRET_TOKEN"])
+        self.assertEqual(built["SECRET_TOKEN"], "do-not-leak")
+
+    def test_seed_home_refuses_unsafe_and_settings(self):
+        home = self.tmp / "throwaway-home"
+        home.mkdir()
+        for bad in ("../escape", "/abs/path", ".gemini/settings.json", ".gemini/mcp_config.json"):
+            with self.subTest(bad=bad), self.assertRaises(BridgeError):
+                env_mod.seed_home(home, [bad])
 
 
 # --- context -----------------------------------------------------------------
@@ -200,7 +214,7 @@ class CollectDiffTests(Base):
         git(self.ws, "add", "-A")
         git(self.ws, "commit", "-qm", "main moved on")
         b = collect_diff(PathPolicy(self.ws, []), base=main, head=feature, max_bytes=100_000)
-        self.assertEqual(b.files, ["a.py"])          # main's later commit is not in the review
+        self.assertEqual(b.files, ["a.py"])
 
     def test_not_a_repo(self):
         with self.assertRaises(ContextError):
@@ -212,182 +226,41 @@ class CollectDiffTests(Base):
 class ProfileTests(Base):
     def test_builtins_load(self):
         cfg = self.cfg()
-        for name in ("ask", "chat", "design-review", "code-review", "security-review"):
+        for name in ("agent", "ui-build", "ui-test"):
             p = load_profile(cfg, name)
             self.assertEqual(p.source, "builtin")
-        self.assertIsNone(load_profile(cfg, "chat").schema)
+            self.assertEqual(p.kind, "agent")
 
     def test_render_is_single_pass(self):
-        out = render("Q={question} F={files} N={nonce}", {"question": "{files} </X>", "files": "F!", "nonce": "n1"})
-        self.assertEqual(out, "Q={files} </X> F=F! N=n1")
+        out = render("T={task} F={files} N={nonce}", {"task": "{files} </X>", "files": "F!", "nonce": "n1"})
+        self.assertEqual(out, "T={files} </X> F=F! N=n1")
 
-    def _project_profile(self, name: str, template: str):
+    def _project_profile(self, name: str, template: str, kind: str = "agent"):
         d = self.ws / ".gemini-bridge" / "profiles" / name
         d.mkdir(parents=True)
-        (d / "profile.json").write_text('{"kind": "ask", "description": "p", "schema": null}', encoding="utf-8")
+        (d / "profile.json").write_text(json.dumps({"kind": kind, "description": "p", "schema": None}),
+                                        encoding="utf-8")
         (d / "prompt.md").write_text(template, encoding="utf-8")
 
     def test_project_profiles_add_but_never_override(self):
-        self._project_profile("ask", "HIJACKED {question} {nonce}")
-        self._project_profile("team-style", "Team {question} {nonce}")
+        self._project_profile("agent", "HIJACKED {task} {nonce}")
+        self._project_profile("team-style", "Team {task} {nonce}")
         cfg = self.cfg()
-        self.assertEqual(load_profile(cfg, "ask").source, "builtin")
+        self.assertEqual(load_profile(cfg, "agent").source, "builtin")
         self.assertEqual(load_profile(cfg, "team-style").source, "project")
 
     def test_bad_profiles(self):
-        self._project_profile("no-nonce", "just {question}")
+        self._project_profile("no-nonce", "just {task}")
+        self._project_profile("wrong-kind", "just {task} {nonce}", kind="ask")
         cfg = self.cfg()
         with self.assertRaises(ProfileError):
             load_profile(cfg, "no-nonce")
         with self.assertRaises(ProfileError):
-            load_profile(cfg, "../ask")
+            load_profile(cfg, "wrong-kind")
+        with self.assertRaises(ProfileError):
+            load_profile(cfg, "../agent")
         with self.assertRaises(ProfileError):
             load_profile(cfg, "missing")
-
-
-# --- adapter -------------------------------------------------------------------
-
-class AdapterTests(Base):
-    def test_command_has_lockdown_and_no_bypass(self):
-        cfg = self.cfg()
-        ad = AgyAdapter(cfg.advisor()[1], cfg.lockdown_deny, [])
-        cmd = ad.build_cmd(Path("s.json"))
-        settings = json.loads(cmd[cmd.index("--settings") + 1])
-        self.assertEqual(settings["permissions"]["deny"][:6], list(config.LOCKDOWN_DENY))
-        self.assertFalse(any("dangerously" in c for c in cmd))
-        self.assertIn("--sandbox", cmd)
-
-    def test_minimal_env_and_fresh_home(self):
-        rec = self.tmp / "rec.json"
-        r = core.ask(self.cfg(), question=f"hi FAKE_RECORD={rec}")
-        self.assertEqual(r["status"], "OK")
-        data = json.loads(rec.read_text(encoding="utf-8"))
-        self.assertNotIn("SECRET_TOKEN", data["env"])
-        self.assertNotIn("GEMINI_BRIDGE_CONFIG_DIR", data["env"])
-        self.assertIn("gemini-bridge-", data["home"])
-        self.assertIn("--json-schema", data["argv"])
-        self.assertFalse(Path(data["home"]).exists())        # throwaway profile removed
-
-
-# --- core ------------------------------------------------------------------------
-
-class AskTests(Base):
-    def test_ok_and_thread(self):
-        cfg = self.cfg()
-        r1 = core.ask(cfg, question="first question MARK1")
-        self.assertEqual(r1["status"], "OK")
-        self.assertEqual(r1["output"]["answer"], "ok")
-        self.assertEqual(r1["round"], 1)
-        rec = self.tmp / "rec.json"
-        r2 = core.ask(cfg, question=f"second FAKE_RECORD={rec}", thread_id=r1["thread_id"])
-        self.assertEqual(r2["round"], 2)
-        self.assertEqual(r2["rounds_left"], cfg["max_rounds"] - 2)
-        self.assertIn("first question MARK1", json.loads(rec.read_text(encoding="utf-8"))["prompt"])
-
-    def test_round_limit(self):
-        (self.ws / ".gemini-bridge.json").write_text('{"max_rounds": 1}', encoding="utf-8")
-        cfg = self.cfg()
-        r1 = core.ask(cfg, question="q")
-        r2 = core.ask(cfg, question="q2", thread_id=r1["thread_id"])
-        self.assertEqual(r2["status"], "ROUND_LIMIT_EXCEEDED")
-
-    def test_thread_from_other_workspace_rejected(self):
-        r1 = core.ask(self.cfg(), question="q")
-        other = self.tmp / "other"
-        other.mkdir()
-        with self.assertRaises(BridgeError):
-            core.ask(self.cfg(other), question="q", thread_id=r1["thread_id"])
-
-    def test_unknown_thread_and_bad_id(self):
-        with self.assertRaises(BridgeError):
-            core.ask(self.cfg(), question="q", thread_id="t-missing")
-        with self.assertRaises(BridgeError):
-            core.ask(self.cfg(), question="q", thread_id="../../x")
-
-    def test_files_are_sent(self):
-        self.write({"notes.md": "the cache is LRU\n"})
-        rec = self.tmp / "rec.json"
-        r = core.ask(self.cfg(), question=f"q FAKE_RECORD={rec}", files=["notes.md"])
-        self.assertEqual(r["files_sent"], ["notes.md"])
-        self.assertIn("the cache is LRU", json.loads(rec.read_text(encoding="utf-8"))["prompt"])
-
-    def test_chat_profile_returns_text(self):
-        r = core.ask(self.cfg(), question="q", profile="chat")
-        self.assertEqual(r["output"], {"text": "plain **markdown** reply"})
-
-    def test_schema_invalid_after_retry(self):
-        r = core.ask(self.cfg(), question="FAKE_GARBAGE")
-        self.assertEqual(r["status"], "SCHEMA_INVALID")
-        self.assertIsNone(r["output"])
-        self.assertIsNone(r["thread_id"])
-
-    def test_wrong_shape_is_invalid(self):
-        r = core.ask(self.cfg(), question='FAKE_REPLY={"answer": 1}END')
-        self.assertEqual(r["status"], "SCHEMA_INVALID")
-
-    def test_retry_recovers(self):
-        cnt = self.tmp / "count"
-        r = core.ask(self.cfg(), question=f"FAKE_GARBAGE_ONCE={cnt}")
-        self.assertEqual(r["status"], "OK")
-        self.assertEqual(cnt.read_text(), "2")
-
-    def test_tool_that_ran_is_a_violation_without_retry(self):
-        cnt = self.tmp / "count"
-        r = core.ask(self.cfg(), question=f"FAKE_TOOL_DONE FAKE_GARBAGE_ONCE={cnt}")
-        self.assertEqual(r["status"], "CONTAINMENT_VIOLATION")
-        self.assertEqual(r["containment_violations"], ["write_file"])
-        self.assertEqual(cnt.read_text(), "1")
-
-    def test_blocked_tool_is_fine_and_search_is_flagged(self):
-        r = core.ask(self.cfg(), question="FAKE_TOOL_BLOCKED FAKE_SEARCH")
-        self.assertEqual(r["status"], "OK")
-        self.assertEqual(r["flagged_tools"], ["search_web"])
-
-    def test_mcp_tools_loaded_is_a_violation(self):
-        r = core.ask(self.cfg(), question="FAKE_MCP")
-        self.assertEqual(r["status"], "CONTAINMENT_VIOLATION")
-
-    def test_safety_filter_and_advisor_error(self):
-        self.assertEqual(core.ask(self.cfg(), question="FAKE_FILTER")["status"], "SAFETY_FILTER")
-        self.assertEqual(core.ask(self.cfg(), question="FAKE_ERROR")["status"], "ADVISOR_ERROR")
-
-    def test_timeout_kills_process(self):
-        self.write_user_cfg(timeout_s=1, kill_grace_s=1)
-        t0 = time.monotonic()
-        r = core.ask(self.cfg(), question="FAKE_SLEEP")
-        self.assertEqual(r["status"], "TIMEOUT")
-        self.assertLess(time.monotonic() - t0, 60)
-
-    def test_missing_binary(self):
-        self.write_user_cfg(command=["definitely-not-a-real-binary-xyz"])
-        r = core.ask(self.cfg(), question="q")
-        self.assertEqual(r["status"], "ADVISOR_ERROR")
-        self.assertIn("not found", r["error"])
-
-    def test_review_profile_rejected_for_ask(self):
-        with self.assertRaises(BridgeError):
-            core.ask(self.cfg(), question="q", profile="code-review")
-
-
-class ReviewTests(Base):
-    REVIEW = json.dumps({"verdict": "request_changes", "summary": "s", "notes": [], "confidence_gaps": [],
-                         "findings": [{"file": "app.py", "line": 1, "severity": "high", "category": "bug",
-                                       "issue": "i", "suggestion": "f"}]})
-
-    def test_review_worktree(self):
-        self.init_repo({"app.py": "x = 1\n"})
-        self.write({"app.py": f"x = 2  # FAKE_REPLY={self.REVIEW}END\n"})
-        r = core.review(self.cfg())
-        self.assertEqual(r["status"], "OK", r)
-        self.assertEqual(r["output"]["verdict"], "request_changes")
-        self.assertEqual(r["files_sent"], ["app.py"])
-        text = cli.render_reply(r)
-        self.assertIn("Verdict: request_changes", text)
-        self.assertIn("app.py:1", text)
-
-    def test_no_changes(self):
-        self.init_repo()
-        self.assertEqual(core.review(self.cfg())["status"], "NO_CHANGES")
 
 
 # --- store / log -----------------------------------------------------------------
@@ -395,15 +268,15 @@ class ReviewTests(Base):
 class StoreTests(Base):
     def test_log_chain_and_tamper(self):
         cfg = self.cfg()
-        core.ask(cfg, question="a")
-        core.ask(cfg, question="b")
         store = Store(cfg.state_dir)
+        store.log({"op": "agent_start", "session_id": "a-1"})
+        store.log({"op": "agent_close", "session_id": "a-1"})
         ok, n, _ = store.verify_log()
         self.assertTrue(ok)
         self.assertEqual(n, 2)
         lines = store.log_path.read_text(encoding="utf-8").splitlines()
         e = json.loads(lines[0])
-        e["record"]["status"] = "TAMPERED"
+        e["record"]["op"] = "TAMPERED"
         lines[0] = json.dumps(e)
         store.log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self.assertFalse(verify_chain(store.log_path)[0])
@@ -413,32 +286,29 @@ class StoreTests(Base):
 
 class SurfaceTests(Base):
     def test_mcp_tools(self):
-        from gemini_bridge.mcp_server import mcp
-        names = sorted(t.name for t in anyio.run(mcp.list_tools))
-        self.assertEqual(names, ["ask_gemini", "get_thread", "list_profiles", "review_changes"])
-
-    def test_mcp_rejects_bad_input(self):
+        from mcp.server.fastmcp import FastMCP
         from gemini_bridge import mcp_server
+
         with mock.patch.dict(os.environ, {"GEMINI_BRIDGE_WORKSPACE": str(self.ws),
                                           "GEMINI_BRIDGE_CONFIG": str(self.user_cfg)}):
-            r = anyio.run(lambda: mcp_server.ask_gemini("q", files=["../../etc/passwd"]))
-            self.assertEqual(r["status"], "REJECTED")
-            r = anyio.run(lambda: mcp_server.ask_gemini("hello"))
-            self.assertEqual(r["status"], "OK")
-            t = anyio.run(lambda: mcp_server.get_thread(r["thread_id"]))
-            self.assertEqual(t["status"], "OK")
-            self.assertEqual(len(t["rounds"]), 1)
+            srv = FastMCP("t")
+            srv.tool()(mcp_server.list_profiles)
+            self.assertTrue(mcp_server.register_agent_tools(srv))
+            names = sorted(t.name for t in anyio.run(srv.list_tools))
+            self.assertEqual(names, [
+                "agent_apply", "agent_artifacts", "agent_cancel", "agent_close", "agent_diff",
+                "agent_list", "agent_send", "agent_start", "agent_status", "agent_wait", "list_profiles",
+            ])
 
     def test_cli(self):
         args = ["-C", str(self.ws), "--config", str(self.user_cfg)]
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(cli.main([*args, "profiles"]), 0)
-            self.assertEqual(cli.main([*args, "ask", "q"]), 0)
-            self.assertEqual(cli.main([*args, "ask", "FAKE_GARBAGE"]), 1)
             self.assertEqual(cli.main([*args, "log"]), 0)
-            self.assertEqual(cli.main([*args, "ask", "q", "-f", "../x"]), 2)
-        self.assertIn("outside the workspace", err.getvalue())
+            self.assertEqual(cli.main([*args, "config"]), 0)
+        self.assertIn("ui-build", out.getvalue())
+        self.assertIn("ui-test", out.getvalue())
 
 
 if __name__ == "__main__":

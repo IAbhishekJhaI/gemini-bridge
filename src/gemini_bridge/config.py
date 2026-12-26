@@ -4,9 +4,8 @@
 
 The user file (``%APPDATA%/gemini-bridge/config.json`` or ``~/.config/gemini-bridge/config.json``,
 or ``$GEMINI_BRIDGE_CONFIG``) may set anything. A project file (``<workspace>/.gemini-bridge.json``)
-comes from the repository being worked on, which may be untrusted, so it can only choose
-defaults and tighten limits: it can never change which program runs, the environment it gets,
-or loosen the tool lockdown.
+comes from the repository being worked on, which may be untrusted, so it can only add to
+``deny_paths``: it can never change which program runs, its environment, or any agent policy.
 """
 from __future__ import annotations
 
@@ -21,27 +20,10 @@ from . import BridgeError
 APP = "gemini-bridge"
 PROJECT_FILE = ".gemini-bridge.json"
 
-# Always denied to the advisor. Config can add rules (extra_deny) but never remove these.
-LOCKDOWN_DENY = ("read_file(*)", "write_file(*)", "command(*)", "read_url(*)", "mcp(*)", "unsandboxed(*)")
-
-ADVISOR_DEFAULTS = {
-    "adapter": "agy",
-    "command": ["agy"],
-    "model": "gemini-4-neon-high",
-    "effort": "high",
-    "timeout_s": 600,
-    "kill_grace_s": 30,
-    "fresh_profile": True,
-    "minimal_env": True,
-    "env_passthrough": [],
-    "copy_from_home": [],
-    "sandbox_flag": True,
-}
-
 AGENT_DEFAULTS = {
-    "enabled": False,                 # agent tools exist only when the USER config turns them on
-    "transport": "acp",               # acp (live per-tool permission) | print (agy rules only)
+    "enabled": True,                  # user config may set false to disable agent tools
     "command": ["agy"],
+    "default_profile": "ui-build",
     "model": "gemini-4-neon-high",
     "effort": "high",
     "max_sessions": 2,
@@ -81,32 +63,20 @@ AGENT_DEFAULTS = {
 }
 
 DEFAULTS = {
-    "default_advisor": "gemini",
-    "advisors": {"gemini": {}},
-    "default_profile": "ask",
-    "default_review_profile": "code-review",
-    "max_rounds": 10,
     "max_context_bytes": 400_000,
     "max_prompt_bytes": 500_000,
-    "lock_timeout_s": 1800,
-    "retries": 1,
-    "review_include_files": True,
     "deny_paths": [
         ".git", ".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks",
         "id_rsa*", "id_dsa*", "id_ecdsa*", "id_ed25519*", ".netrc", ".npmrc", ".pypirc",
         ".git-credentials", "*.kdbx", "credentials.json", "secrets.*", ".aws", ".ssh", ".gnupg",
     ],
-    "extra_deny": [],
-    "flag_tools": ["search_web"],
-    "log_outputs": True,
     "state_dir": None,
     "agent": {},
 }
 
 # Keys a project file may set. Lists are appended (can only add restrictions).
-PROJECT_KEYS = {"default_profile", "default_review_profile", "default_advisor", "max_rounds",
-                "deny_paths", "extra_deny", "review_include_files"}
-APPEND_KEYS = {"deny_paths", "extra_deny"}
+PROJECT_KEYS = {"deny_paths"}
+APPEND_KEYS = {"deny_paths"}
 
 
 def config_dir() -> Path:
@@ -148,26 +118,10 @@ class Config:
     warnings: list[str] = field(default_factory=list)
     config_file: str | None = None       # the user config file that was read, if any
 
-    def advisor(self, name: str | None = None) -> tuple[str, dict]:
-        name = name or self.raw["default_advisor"]
-        advisors = self.raw["advisors"]
-        if name not in advisors:
-            raise BridgeError(f"unknown advisor {name!r} (configured: {', '.join(sorted(advisors))})")
-        return name, advisors[name]
-
-    @property
-    def advisor_names(self) -> list[str]:
-        return sorted(self.raw["advisors"])
-
     @property
     def state_dir(self) -> Path:
         v = self.raw.get("state_dir")
         return Path(v).expanduser() if v else default_state_dir()
-
-    @property
-    def lockdown_deny(self) -> list[str]:
-        extra = [r for r in self.raw.get("extra_deny", []) if r not in LOCKDOWN_DENY]
-        return [*LOCKDOWN_DENY, *extra]
 
     def __getitem__(self, key: str):
         return self.raw[key]
@@ -176,17 +130,13 @@ class Config:
 def _merge_user(base: dict, user: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in user.items():
-        if k == "advisors":
-            if not isinstance(v, dict) or not v:
-                raise BridgeError("'advisors' must be a non-empty object")
-            out["advisors"] = v            # replaces the built-in set
-        elif k == "agent":
+        if k == "agent":
             if not isinstance(v, dict):
                 raise BridgeError("'agent' must be an object")
             out["agent"] = {**out.get("agent", {}), **v}
-        elif k in ("deny_paths", "flag_tools", "extra_deny") and not isinstance(v, list):
-            raise BridgeError(f"{k!r} must be a list")
-        else:
+        elif k == "deny_paths" and not isinstance(v, list):
+            raise BridgeError("'deny_paths' must be a list")
+        elif k in DEFAULTS:
             out[k] = v
     return out
 
@@ -197,37 +147,19 @@ def _merge_project(cfg: dict, proj: dict, warnings: list[str]) -> dict:
         if k not in PROJECT_KEYS:
             warnings.append(f"{PROJECT_FILE}: ignored key {k!r} (only allowed in the user config)")
             continue
-        if k in APPEND_KEYS:
-            if isinstance(v, list):
-                out[k] = [*out.get(k, []), *[str(x) for x in v]]
-        elif k == "max_rounds":
-            out[k] = min(int(out[k]), int(v))      # may only tighten
-        elif k == "review_include_files":
-            out[k] = bool(out[k]) and bool(v)      # may only tighten
-        else:
-            out[k] = v
+        if k in APPEND_KEYS and isinstance(v, list):
+            out[k] = [*out.get(k, []), *[str(x) for x in v]]
     return out
 
 
 def _finish(raw: dict) -> dict:
-    raw["advisors"] = {name: {**ADVISOR_DEFAULTS, **(a or {})} for name, a in raw["advisors"].items()}
-    for name, a in raw["advisors"].items():
-        if isinstance(a["command"], str):
-            a["command"] = [a["command"]]
-        if not a["command"] or not all(isinstance(c, str) for c in a["command"]):
-            raise BridgeError(f"advisor {name!r}: 'command' must be a non-empty list of strings")
-    if raw["default_advisor"] not in raw["advisors"]:
-        raise BridgeError(f"default_advisor {raw['default_advisor']!r} is not in 'advisors'")
-    for k in ("max_rounds", "max_context_bytes", "max_prompt_bytes", "retries"):
+    for k in ("max_context_bytes", "max_prompt_bytes"):
         raw[k] = int(raw[k])
-    raw["lock_timeout_s"] = float(raw["lock_timeout_s"])
     ag = {**AGENT_DEFAULTS, **(raw.get("agent") or {})}
     if isinstance(ag["command"], str):
         ag["command"] = [ag["command"]]
     if not ag["command"] or not all(isinstance(c, str) for c in ag["command"]):
         raise BridgeError("agent: 'command' must be a non-empty list of strings")
-    if ag["transport"] not in ("acp", "print"):
-        raise BridgeError("agent: 'transport' must be 'acp' or 'print'")
     for k in ("allow_commands", "deny_commands", "allow_hosts", "link_dirs", "mcp_servers",
               "env_passthrough", "copy_from_home"):
         if not isinstance(ag[k], list):
