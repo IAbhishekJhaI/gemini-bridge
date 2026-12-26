@@ -120,7 +120,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_commands_cannot_leave_the_workspace_in_disguise(self):
         self.check(self.default_policy(), "deny", [
-            "cat a.txt,C:/Windows/win.ini", "cat a.txt,../x", "Get-Content -Path:../x", "Get-ChildItem Env:",
+            f"cat a.txt,{self.root.parent.as_posix()}/x", "cat a.txt,../x", "Get-Content -Path:../x", "Get-ChildItem Env:",
             "cat Env:PATH", "cat FileSystem::C:/x", "git grep -f../x foo"])
 
     def test_program_flags_that_write_or_execute(self):
