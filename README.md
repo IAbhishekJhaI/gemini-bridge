@@ -1,65 +1,40 @@
 # gemini-bridge
 
+[![CI](https://github.com/IAbhishekJhaI/gemini-bridge/actions/workflows/ci.yml/badge.svg)](https://github.com/IAbhishekJhaI/gemini-bridge/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
+[![MCP + ACP](https://img.shields.io/badge/protocol-MCP%20%E2%86%92%20ACP-6366f1.svg)](docs/architecture.md)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**Put Google's Gemini on Claude Code's team as a coding and UI QA teammate, with the safety on.**
+**Delegate coding and browser QA tasks from Claude Code to Google's Gemini (`agy acp`) — inside isolated git worktrees, gated by a fail-closed policy hook on every step.**
 
-You're building something with Claude Code. gemini-bridge lets Claude delegate real tasks to **Gemini** running inside Google's **Antigravity CLI (`agy acp`)** — like *"add a dark-mode toggle to the header"*, *"fix this failing test"*, *"build this settings page"*, or *"click through the signup flow and screenshot anything broken"*.
-
-Gemini works in a **separate copy of your project** (a git worktree on its own branch), every single action it tries is checked against a strict policy first, Claude reviews the diff and screenshots, and nothing lands in your real files until it's approved.
+Claude Code stays in charge of your repo while Gemini works in a separate copy (`gemini/<id>` branch) with real tools and a private headless Chrome. Every file access, shell command, and browser navigation is checked before it runs. Claude inspects the diff and screenshots, and nothing touches your working tree until you apply it.
 
 > Not affiliated with Google or Anthropic.
 
 ---
 
-## Why you'd want this
+## Quickstart
 
-- **Two AIs working, one checking the other.** Gemini builds or tests in its own workspace, and Claude reviews Gemini's diff and screenshots before anything is applied. You get a second worker from a different vendor *and* a built-in reviewer.
-- **Real browser testing.** Gemini can open your running app in a private headless Chrome, click around, and bring back screenshots of what it saw. Useful for UI work, where "it compiles" doesn't mean "it looks right".
-- **Your project stays clean.** Gemini works on its own `gemini/<id>` branch in its own worktree folder. Don't like the result? Close the session and it's gone.
-- **Safe by default.** Every file read/write, shell command, and browser action passes a fail-closed `PreToolUse` policy hook first. If any tool step slips past without being checked, the session is stopped and marked failed.
-- **Everything is logged.** Starts, follow-ups, applies, closes, and blocked actions go into a local hash-chained audit log.
+Sign in to Google's [Antigravity CLI (`agy`)](https://antigravity.google) once (`agy` in a terminal), then:
 
----
-
-## How it works (the 30-second version)
-
-```text
-You / Claude Code ──► gemini-bridge (MCP / CLI) ──► detached worker ──► Antigravity CLI (`agy acp`)
-                                                          │
-                                                          ├─ git worktree on branch `gemini/<id>`
-                                                          ├─ PreToolUse policy hook on every tool step
-                                                          ├─ private headless Chrome (localhost only)
-                                                          └─ optional dev server (`serve`)
-
-You review the report, `agent_diff`, and screenshots (`agent_artifacts`), then `agent_apply` or `agent_close`.
+```sh
+git clone https://github.com/IAbhishekJhaI/gemini-bridge.git
+cd gemini-bridge
+pipx install .
+gemini-bridge doctor --live
+claude mcp add --scope user gemini-bridge -- gemini-bridge mcp
 ```
 
-It talks to Gemini through Google's **Antigravity CLI** (`agy acp`), using your existing Antigravity account and plan.
+Raise Claude Code's MCP timeout so `agent_wait` polls don't time out (`setx MCP_TOOL_TIMEOUT 300000` on Windows, or `export MCP_TOOL_TIMEOUT=300000` in `~/.zshrc` / `~/.bashrc`), restart Claude Code, and ask:
 
----
+> *"Have Gemini build a dark-mode toggle in the header, verify it in the browser, and show me the diff and screenshots."*
 
-## What you need
+<details>
+<summary><strong>Or let Claude Code set it up for you (copy-paste prompt)</strong></summary>
 
-- **Python 3.10 or newer** and **git**
-- **[Antigravity CLI (`agy`)](https://antigravity.google)** installed and **signed in once** (run `agy` in a terminal and finish the login)
-- **Claude Code** (or any other app that supports MCP servers), if you want Claude to use it
-- Your project has to be a **git repo** (with at least one commit)
-- **Google Chrome or Chromium** installed for the browser QA features (or set `agent.browser_executable`)
-- Sessions use your Antigravity plan's quota.
-
-> **Alpha status:** Tested live on Windows 11 (`agy` 1.5.20). The automated offline test suite runs on Windows, macOS, and Linux, but live `agy acp` calls haven't been verified on macOS/Linux yet. `gemini-bridge doctor --live` checks whether it works on your machine.
-
----
-
-## Setup
-
-### Easiest way: let Claude Code set it up
-
-1. **Sign in to `agy` yourself first.** Open a terminal, run `agy`, and finish the login. Claude can't do this part because it's an interactive login.
-2. **Read [SECURITY.md](SECURITY.md)** so you know what delegated sessions can and cannot do.
-3. **Paste this into Claude Code:**
+1. Sign in to `agy` yourself first (open a terminal, run `agy`, and finish the interactive login).
+2. Read [SECURITY.md](SECURITY.md) so you know what delegated sessions can and cannot do.
+3. Paste this into Claude Code:
 
 ```text
 Set up gemini-bridge (https://github.com/IAbhishekJhaI/gemini-bridge) for me:
@@ -75,52 +50,12 @@ Set up gemini-bridge (https://github.com/IAbhishekJhaI/gemini-bridge) for me:
 When done, tell me to restart Claude Code.
 ```
 
-4. **Restart Claude Code completely** (quit and reopen) so it picks up the new tools and settings.
-5. Try it out: *"Have Gemini add a loading spinner to the submit button, then show me its diff"* or *"Start the dev server and have Gemini test the signup flow and share screenshots"*.
+4. Restart Claude Code completely and confirm with `claude mcp get gemini-bridge` (`Connected`).
 
-### Manual way
-
-#### Step 1: Install it
-
-```sh
-git clone https://github.com/IAbhishekJhaI/gemini-bridge.git
-cd gemini-bridge
-pipx install .
-```
-
-`pipx` puts the tool in its own isolated environment so it can't clash with your other Python packages. Don't have pipx? Install it the way [pipx's docs](https://pipx.pypa.io/stable/installation/) suggest for your system (e.g. `scoop install pipx` on Windows, `brew install pipx` on macOS, `sudo apt install pipx` on Ubuntu). Avoid `pip install --user pipx` into the Python your other projects use.
-
-#### Step 2: Check it works
-
-```sh
-gemini-bridge doctor --live
-```
-
-This checks `git`, `agy`, your configured model, and Chrome/Chromium, then runs a short scratch-repo ACP session (using a small amount of quota) to confirm sign-in and verify that an in-worktree write succeeds while an outside write (`../escape.txt`) is blocked by the `PreToolUse` hook.
-
-#### Step 3: Connect it to Claude Code
-
-```sh
-claude mcp add --scope user gemini-bridge -- gemini-bridge mcp
-```
-
-#### Step 4: Give `agent_wait` enough time
-
-`agent_wait` waits up to `wait_cap_s` (default 120 s) per poll. Make sure Claude Code's MCP tool timeout is higher than that:
-
-- **Windows (PowerShell):** `setx MCP_TOOL_TIMEOUT 300000`
-- **macOS / Linux:** add `export MCP_TOOL_TIMEOUT=300000` to your `~/.zshrc` or `~/.bashrc`
-
-#### Step 5: Restart Claude Code and check
-
-```sh
-claude mcp get gemini-bridge
-```
-
-It should say `Connected`. Claude Code starts the bridge inside whatever project folder you open, so Gemini only works on that repository.
+</details>
 
 <details>
-<summary><strong>Using a different MCP app (JSON config)</strong></summary>
+<summary><strong>Using another MCP client (JSON config)</strong></summary>
 
 ```json
 {
@@ -140,49 +75,58 @@ It should say `Connected`. Claude Code starts the bridge inside whatever project
 
 ---
 
-## Using gemini-bridge
+## Why gemini-bridge?
 
-> 💡 **Commit (or stash) your work before starting a session.** Gemini's worktree starts from your last **commit** (or `--base`), so uncommitted changes aren't in it.
+- **Cross-vendor coding + review loop** — Delegate frontend work, tests, refactors, or bug fixes to Gemini while Claude reviews the resulting diff and screenshots before anything lands.
+- **Built-in browser QA with screenshots** — Spin up your dev server (`serve`) and let Gemini click through your running app in a dedicated headless Chrome (`ui-test` / `ui-build`), returning structured findings and screenshots Claude can inspect directly.
+- **Worktree isolation by default** — Every session runs in its own git worktree (`gemini/<id>`), with `node_modules` linked from your checkout. Your working tree and git index stay untouched until `agent_apply`, and nothing is auto-committed.
+- **Fail-closed policy on every tool step** — A `PreToolUse` hook (`matcher: *`) gates every file read, write, command, and browser action — plus a `strict` backstop that kills the session if any completed step skipped the hook.
+- **Official `agy acp` transport, minimal footprint** — Runs unmodified `agy acp` in detached resumable workers (`session/load`), using only Python 3.10+ (`mcp` and `jsonschema`), with a hash-chained local audit log (`gemini-bridge log`).
 
-### How a session goes
+---
+
+## How it works
 
 ```text
-1. agent_start   Claude gives Gemini a task. A separate worktree is made on branch gemini/<id>, and Gemini starts working in the background.
-2. agent_wait    Claude checks in (repeat with since=next_since until idle): messages, steps taken, blocked actions.
-3. Review        Claude reads Gemini's report, agent_diff (the code changes), and agent_artifacts (screenshots).
-4. Not right?    agent_send: Claude sends feedback, Gemini takes another turn → back to step 2.
-5. Looks good?   agent_apply: the changes are copied into your working tree (not committed).
-6. Done          agent_close: the worktree and branch are removed (or kept with keep_branch=true).
+You / Claude Code ──MCP──► gemini-bridge ──► detached worker ──► Antigravity CLI (`agy acp`)
+                                                   │
+                                                   ├─ git worktree (branch `gemini/<id>`)
+                                                   ├─ PreToolUse policy hook on every step
+                                                   ├─ loopback-only headless Chrome (fresh profile)
+                                                   └─ optional dev server (`serve`)
 ```
 
-You don't need to memorize commands — just talk to Claude Code normally:
+### Session lifecycle
 
-| You say something like… | What happens |
+```text
+1. agent_start     Create worktree on gemini/<id> and launch detached worker (returns immediately)
+2. agent_wait      Poll progress until state is "idle" (messages, tool calls, denials, plan, report)
+3. Review          Inspect the structured report, `agent_diff`, and screenshots via `agent_artifacts`
+4. agent_send      Send feedback for another turn (restarts & resumes the worker if it went idle)
+5. agent_apply     Apply a checked patch to your working tree (no commit; refuses denied paths/symlinks)
+6. agent_close     Remove the worktree and branch (or commit onto `gemini/<id>` with `keep_branch=true`)
+```
+
+> [!TIP]
+> **Commit or stash your work before starting a session.** Worktrees start from a git commit (`HEAD` by default), so uncommitted changes are not visible to Gemini.
+
+---
+
+## Usage
+
+### From Claude Code
+
+Just ask in plain English — Claude orchestrates the tool loop for you:
+
+| You say | What happens |
 |---|---|
-| *"Have Gemini add a dark-mode toggle to the header, then review its diff"* | `agent_start` (`ui-build`), `agent_wait`, `agent_diff`, review, `agent_apply` |
-| *"Have Gemini test the login page in the browser and share screenshots"* | `agent_start` (`ui-test`) with your dev server URL; returns findings + screenshots |
-| *"Tell Gemini to use our Button component instead"* | `agent_send` with that feedback |
-| *"Show me what Gemini changed"* | `agent_diff` |
-| *"Apply Gemini's changes"* | `agent_apply` |
-| *"Stop Gemini"* | `agent_cancel` (keeps the worktree so you can still inspect it) |
+| *"Have Gemini add a dark-mode toggle to the header, then review its diff"* | `agent_start` (`ui-build`) → `agent_wait` → `agent_diff` → review → `agent_apply` |
+| *"Start the dev server and have Gemini test the signup flow with screenshots"* | `agent_start` (`ui-test`, `serve`, `url`) → `agent_wait` → `agent_artifacts` |
+| *"Tell Gemini to use our existing Button component instead"* | `agent_send` → `agent_wait` |
+| *"Show me what Gemini changed"* / *"Apply its changes"* | `agent_diff` / `agent_apply` |
+| *"Stop Gemini"* / *"Clean up that session"* | `agent_cancel` (keeps worktree) / `agent_close` (removes worktree) |
 
-### MCP tools
-
-| Tool | What it does |
-|---|---|
-| `agent_start(task, profile?, base?, files?, url?, serve?, model?)` | Creates the worktree on `gemini/<id>` and starts Gemini in the background. Returns immediately. `serve` starts your dev server; `url` is the local page to test. |
-| `agent_wait(session_id, since?, timeout_s?)` | Waits (up to `wait_cap_s`, default 120 s) and returns new events: messages, tool steps, blocked actions, plan, final report. Repeat with `since=next_since` until `idle`. |
-| `agent_status(session_id)` | Current state, report, number of changed files, and number of blocked actions. |
-| `agent_send(session_id, message)` | Send feedback or a follow-up instruction (restarts and resumes the worker if it went idle). |
-| `agent_diff(session_id, full?)` | Show what Gemini changed against its base commit. |
-| `agent_artifacts(session_id)` | List screenshots and output files as local paths Claude can inspect. |
-| `agent_apply(session_id, three_way?)` | Apply Gemini's changes to your working tree (doesn't commit). |
-| `agent_cancel(session_id)` | Stop the current turn while keeping the worktree around to inspect. |
-| `agent_close(session_id, keep_branch?)` | End the session and remove the worktree (optionally commit onto `gemini/<id>` first). |
-| `agent_list(all_workspaces?)` | List sessions and their states. |
-| `list_profiles()` | List all available agent profiles. |
-
-### From your terminal
+### From the terminal
 
 ```sh
 gemini-bridge agent start -p ui-build "Add a dark-mode toggle to the header" \
@@ -194,48 +138,77 @@ gemini-bridge agent apply <session_id>
 gemini-bridge agent close <session_id>
 ```
 
-Other CLI utilities: `gemini-bridge profiles`, `gemini-bridge log` (verifies the hash chain), `gemini-bridge config`, `gemini-bridge doctor [--live]`.
-
-### Agent profiles
-
-| Profile | Good for | Final report has |
-|---|---|---|
-| `ui-build` *(default)* | Building UI in the worktree, running project checks, optionally checking in the browser | `summary`, `files_changed`, `commands_run`, `how_to_verify`, `screenshots`, `open_issues` |
-| `ui-test` | Clicking through the app in a browser and taking screenshots. Can only write under `.gemini-bridge-artifacts/` | `verdict`, `summary`, `findings`, `coverage`, `screenshots`, `blockers` |
-| `agent` | General coding tasks | same as `ui-build` |
+Utility commands: `gemini-bridge doctor [--live]`, `gemini-bridge profiles`, `gemini-bridge config`, `gemini-bridge log`.
 
 ---
 
-## How it keeps you safe
+## Profiles & MCP tools
 
-- **Isolated git worktree:** Gemini works in its own copy on branch `gemini/<id>`, never in your working tree or index.
-- **Policy hook on every step:** Every read, write, command, and browser action passes a fail-closed `PreToolUse` hook before executing. If the hook errors, the step is denied.
-- **Files:** Only inside the worktree, never `.git` or anything in `deny_paths` (`.env*`, keys, credentials). `ui-test` may only write under `.gemini-bridge-artifacts/`.
-- **Commands:** Only allowlisted build/test/read-only git commands, one plain command at a time (no shell operators like `&&` or `|`, no `git push`, no package installs). Commands can't name `deny_paths` files, and `ui-test` gets read-only commands only. Your `serve` command is checked against its own list.
-- **Browser:** Dedicated headless Chrome with a fresh profile (none of your logins or cookies) restricted to `allow_hosts` (`localhost` by default).
-- **Backstop (`strict: true`):** If any tool step completes without passing the hook, the session is cancelled and marked `failed`.
-- **Nothing lands automatically:** Changes only touch your working tree when you run `agent_apply`, and nothing is committed.
+### Built-in profiles
 
-> ⚠️ **The honest catch:** Gemini can run allowlisted build/test commands (`npm run ...`, `pytest`), and it can edit the files those commands execute (like `package.json` scripts or test files). Only use gemini-bridge on repositories you trust, and always review `agent_diff` before applying. Full details in [SECURITY.md](SECURITY.md).
+| Profile | Best for | Write scope | Structured report fields |
+|---|---|---|---|
+| `ui-build` *(default)* | Implementing UI, running project checks, optional browser verification | Worktree | `summary`, `files_changed`, `commands_run`, `how_to_verify`, `screenshots`, `open_issues` |
+| `ui-test` | Browser QA with screenshots (read-only commands, no source edits) | `.gemini-bridge-artifacts/` only | `verdict`, `summary`, `findings`, `coverage`, `screenshots`, `blockers` |
+| `agent` | General coding tasks, refactors, tests | Worktree | Same as `ui-build` |
+
+### MCP tools
+
+| Tool | Description |
+|---|---|
+| `agent_start(task, profile?, base?, files?, url?, serve?, model?)` | Create a worktree on `gemini/<id>` and start Gemini in the background. |
+| `agent_wait(session_id, since?, timeout_s?)` | Wait up to `wait_cap_s` (default 120 s) for progress or turn completion; pass `since=next_since` to continue. |
+| `agent_status(session_id)` | Current state, report, changed file count, and denied action count. |
+| `agent_send(session_id, message)` | Queue a follow-up turn (resumes the worker via `session/load` if idle-stopped). |
+| `agent_diff(session_id, full?)` | File list, stat, and unified diff against the session's base commit. |
+| `agent_artifacts(session_id)` | List harvested screenshots and artifacts as local file paths. |
+| `agent_apply(session_id, three_way?)` | Apply the session patch to your working tree without committing. |
+| `agent_cancel(session_id)` | Cancel the active turn while keeping the worktree for inspection. |
+| `agent_close(session_id, keep_branch?)` | Stop the worker and remove the worktree (optionally commit onto `gemini/<id>`). |
+| `agent_list(all_workspaces?)` | List sessions and states for this workspace (or all workspaces). |
+| `list_profiles()` | List built-in, user, and project agent profiles. |
 
 ---
 
-## Terms of service & privacy
+## Requirements
 
-- **Antigravity (`agy`):** gemini-bridge runs the unmodified official `agy acp` binary using Antigravity's supported Agent Client Protocol and `PreToolUse` hook mechanisms. It never extracts, reads, or forwards OAuth tokens.
-- **Claude Code:** gemini-bridge is a standard local MCP server and does not touch Claude credentials or runtime internals.
-- **Data:** Code and prompts sent to Gemini leave your machine under your Google Antigravity account's terms (which, on consumer plans, may allow Google to use inputs for product improvement). Do not send proprietary code unless your plan and employer policies allow it.
+- **Python 3.10+** and **git** (your project must be a git repo with at least one commit)
+- **[Antigravity CLI (`agy`)](https://antigravity.google)** installed and signed in once (sessions use your Antigravity quota)
+- **Claude Code** (or any MCP-compatible client) for MCP usage
+- **Google Chrome or Chromium** for browser QA features (or configure `agent.browser_executable`)
+
+> [!NOTE]
+> **Alpha status:** Live `agy acp` sessions have been tested on Windows 11 (`agy` 1.5.20–1.5.22). The offline test suite runs in CI on Windows, macOS, and Linux, while live `agy` sign-in under a throwaway `HOME` is still unverified on macOS/Linux. Run `gemini-bridge doctor --live` to verify your setup.
 
 ---
 
-## Settings
+## Security & Trust Model
 
-Defaults work out of the box. Your user settings file is here (`gemini-bridge config` prints the exact path):
-- **Windows:** `%APPDATA%\gemini-bridge\config.json`
-- **macOS / Linux:** `~/.config/gemini-bridge/config.json`
-- **Or anywhere:** point `$GEMINI_BRIDGE_CONFIG` at it
+Every session runs inside layered guardrails:
 
-Example (every key is optional):
+- **Isolated worktree & throwaway profile** — Separate `gemini/<id>` worktree, temporary `HOME` (zero user MCP servers, cookies, or memory loaded), and a minimal OS environment allowlist (no ambient API keys or tokens).
+- **Fail-closed `PreToolUse` hook + `strict` backstop** — Every file read/write, shell command, and browser step is checked before execution. Any hook error denies the step; any completed tool step missed by the hook cancels and fails the session.
+- **Hardened command & path policy** — One plain command at a time (no shell operators, blocks, or `%VAR%` expansion); no reading `.git` or `deny_paths` (`.env*`, keys, credentials); `ui-test` is limited to read-only commands; `serve` has its own `allow_serve_commands` list; `agent_apply` rejects patches touching `deny_paths` or introducing symlinks/submodules.
+- **Sandboxed browser** — Fresh headless Chrome profile with a dead proxy (`127.0.0.1:9`) and host-resolver rules limiting network access strictly to `allow_hosts` (`localhost`, `127.0.0.1`, `[::1]` by default).
+- **Untrusted repos cannot weaken policy** — Project `.gemini-bridge.json` files can only append to `deny_paths`; project profiles can only add new names, never shadow built-in or user profiles.
+- **Tamper-evident audit log** — Session lifecycle events are hash-chained in `log.jsonl` and verifiable with `gemini-bridge log`.
+
+> [!WARNING]
+> **The honest catch:** Gemini can run allowlisted build/test commands (`npm run ...`, `pytest`) and can edit files those commands execute (such as `package.json` scripts or test files). Only use `gemini-bridge` on repositories you trust, and always review `agent_diff` before calling `agent_apply`. See [SECURITY.md](SECURITY.md) for the full threat model.
+
+---
+
+## Terms of Service & Privacy
+
+- **Antigravity (`agy`):** Invokes the unmodified official `agy acp` binary via Antigravity's supported Agent Client Protocol and `PreToolUse` hook mechanisms. It never extracts, reads, or forwards OAuth tokens.
+- **Claude Code:** Standard local MCP server; does not touch Claude credentials or runtime internals.
+- **Data:** Prompts, attached files, and worktree code accessed during a session are sent to Google under your Antigravity account's terms. Avoid sending proprietary code unless your plan and organization policies permit it.
+
+---
+
+## Configuration
+
+Defaults work out of the box. Run `gemini-bridge config` to inspect the active config and user config path (`%APPDATA%\gemini-bridge\config.json` on Windows, `~/.config/gemini-bridge/config.json` on macOS/Linux, or `$GEMINI_BRIDGE_CONFIG`).
 
 ```json
 {
@@ -250,87 +223,79 @@ Example (every key is optional):
 ```
 
 <details>
-<summary><strong>All settings explained</strong></summary>
+<summary><strong>All configuration keys</strong></summary>
 
-Top-level keys:
+**Top-level keys:**
 
-| Key | Default | What it does |
+| Key | Default | Description |
 |---|---|---|
-| `deny_paths` | `.git`, `.env*`, keys, certs, credentials | File patterns blocked from context, reads, writes, diffs, and apply. Setting this key in user config replaces the default list. |
-| `max_context_bytes` | `400000` | Max size of files passed to `agent_start(files=...)`. |
-| `max_prompt_bytes` | `500000` | Max size of the rendered task prompt. |
-| `state_dir` | `%LOCALAPPDATA%\gemini-bridge` / `~/.local/state/gemini-bridge` | Where sessions, worktrees, and `log.jsonl` live (or `$GEMINI_BRIDGE_STATE_DIR`). |
+| `deny_paths` | `.git`, `.env*`, keys, certs, credentials | Patterns blocked from reads, writes, context, diffs, and apply. Replaces default list in user config. |
+| `max_context_bytes` | `400000` | Max total bytes of files passed to `agent_start(files=...)`. |
+| `max_prompt_bytes` | `500000` | Max rendered task prompt size. |
+| `state_dir` | `%LOCALAPPDATA%\gemini-bridge` / `~/.local/state/gemini-bridge` | Storage root for sessions, worktrees, and `log.jsonl` (or `$GEMINI_BRIDGE_STATE_DIR`). |
 
-Keys under `"agent"`:
+**Keys under `"agent"`:**
 
-| Key | Default | What it does |
+| Key | Default | Description |
 |---|---|---|
 | `enabled` | `true` | Set `false` in user config to disable all `agent_*` tools. |
-| `command` | `["agy"]` | Command used to launch Antigravity CLI. |
+| `command` | `["agy"]` | Command used to launch the Antigravity CLI. |
 | `default_profile` | `"ui-build"` | Default profile when `profile` is omitted in `agent_start`. |
-| `model`, `effort` | `gemini-4-neon-high`, `high` | Which Gemini model and thinking effort to request. |
-| `max_sessions` | `2` | Max concurrent active sessions. |
-| `turn_timeout_s`, `session_timeout_s`, `idle_timeout_s` | `900`, `3600`, `900` | Timeouts in seconds. Idle workers exit and resume on `agent_send`. |
-| `wait_cap_s` | `120` | Max seconds a single `agent_wait` call waits (keep below `MCP_TOOL_TIMEOUT`). |
-| `allow_commands`, `deny_commands` | build/test/git-read; push/installs | Argv patterns (`*` at end = wildcard). `deny_commands` wins. Setting either replaces its default list. `ui-test` (any `write_scope: "artifacts"` profile) only gets the read-only ones. |
-| `allow_serve_commands` | common dev servers (`npm run *`, `npm start`, `pnpm dev`, `npx vite`, `uvicorn *`, ...) | What `serve` may run. Gemini itself can't run these unless they are also in `allow_commands`. Setting it replaces the default list. |
-| `allow_hosts` | `["localhost", "127.0.0.1", "[::1]"]` | Hosts the browser and fetches may reach. |
-| `link_dirs` | `["node_modules"]` | Directories linked from your workspace into each worktree so builds work without reinstalling. |
-| `browser`, `browser_headless`, `browser_executable` | `true`, `true`, `null` (auto) | Browser toggle, headless mode, custom Chrome/Chromium path. |
-| `allow_web_search`, `allow_subagents` | `false` | Loosen policy intentionally. |
-| `strict` | `true` | Cancel and fail the session if any tool step skipped the hook. |
+| `model`, `effort` | `gemini-4-neon-high`, `high` | Gemini model ID and thinking effort (`thought_level`). |
+| `max_sessions` | `2` | Maximum concurrent active sessions. |
+| `turn_timeout_s`, `session_timeout_s`, `idle_timeout_s` | `900`, `3600`, `900` | Timeouts in seconds. Idle workers stop cleanly and resume on `agent_send`. |
+| `wait_cap_s` | `120` | Max seconds per `agent_wait` poll (keep below `MCP_TOOL_TIMEOUT`). |
+| `allow_commands`, `deny_commands` | build/test/git-read; push/installs | Argv patterns (`*` trailing wildcard). `deny_commands` wins; `artifacts`-scoped profiles only get read-only commands. |
+| `allow_serve_commands` | `npm run *`, `pnpm dev`, `npx vite`, `uvicorn *`, … | Separate allowlist for `serve` (not granted to Gemini itself unless also in `allow_commands`). |
+| `allow_hosts` | `["localhost", "127.0.0.1", "[::1]"]` | Hosts permitted for browser navigation and URL fetches. |
+| `link_dirs` | `["node_modules"]` | Directories linked from your workspace into each worktree. |
+| `browser`, `browser_headless`, `browser_executable` | `true`, `true`, `null` | Toggle browser QA, headless window, or explicit Chrome/Chromium path. |
+| `allow_web_search`, `allow_subagents` | `false` | Opt-in policy relaxations. |
+| `strict` | `true` | Fail the session if any completed tool step skipped the hook. |
 | `sandbox_flag` | `true` | Pass `--sandbox` to `agy acp`. |
-| `env_passthrough`, `copy_from_home` | `[]`, `[]` | Extra env vars or auth files copied into the throwaway profile if needed on macOS/Linux. |
+| `env_passthrough`, `copy_from_home` | `[]`, `[]` | Extra env vars or auth files copied into the throwaway profile (refuses `settings.json` / `mcp_config.json`). |
 | `mcp_servers` | `[]` | Extra ACP `mcpServers` entries passed into each session. |
-
-Sessions and worktrees live in `<state_dir>/agent/sessions/<id>/` and `<state_dir>/agent/worktrees/<id>/`.
 
 </details>
 
 <details>
-<summary><strong>Project settings and custom profiles</strong></summary>
+<summary><strong>Project settings & custom profiles</strong></summary>
 
-**Project settings (`<project>/.gemini-bridge.json`)** can only append to `deny_paths`. Every other key (including `agent` and `state_dir`) is ignored with a warning, so a repo you download can't weaken policy or swap in a different command.
+- **Project config (`<repo>/.gemini-bridge.json`)** can only append to `deny_paths`. All other keys (`agent`, `state_dir`, etc.) are ignored with a warning.
+- **Custom profiles:** place a folder under `<config-dir>/profiles/<name>/` (or `<repo>/.gemini-bridge/profiles/<name>/` to add project-specific names without overriding built-in/user ones) containing:
+  - `profile.json`: `{"kind": "agent", "description": "...", "schema": "schema.json" | null, "write_scope": "worktree" | "artifacts", "browser": true | false, "browser_first": true | false}`
+  - `prompt.md`: must include `{task}` and `{nonce}` around untrusted sections. Available placeholders: `{task}`, `{files}`, `{omitted}`, `{url}`, `{base}`, `{artifacts_dir}`, `{report_schema}`, `{nonce}`.
+  - `schema.json` *(optional)*: JSON Schema (`"type": "object"`) validated against the final ` ```json ` report block.
 
-**Custom agent profiles:** create `<config-dir>/profiles/<name>/` with:
-- `profile.json`: `{"kind": "agent", "description": "...", "schema": "schema.json" | null, "write_scope": "worktree" | "artifacts", "browser": true | false, "browser_first": true | false}`
-- `prompt.md`: prompt template. Must include `{task}` and wrap untrusted sections with `{nonce}`. Placeholders: `{task}` `{files}` `{omitted}` `{url}` `{base}` `{artifacts_dir}` `{report_schema}` `{nonce}`.
-- `schema.json` *(optional)*: JSON Schema with top-level `"type": "object"` for the final report.
+</details>
 
-**Precedence:** user profiles override built-in profiles. Repo profiles in `<repo>/.gemini-bridge/profiles/` can only **add** new names, never replace built-in or user profiles.
+<details>
+<summary><strong>Troubleshooting</strong></summary>
+
+- **Tools don't show up in Claude Code:** Fully restart Claude Code and verify `claude mcp get gemini-bridge` reports `Connected`.
+- **`agent_wait` times out in Claude Code:** Set `MCP_TOOL_TIMEOUT` above `wait_cap_s` (e.g. `300000` ms) and restart Claude Code.
+- **"agent sessions need a git repository":** Run `git init` and make at least one commit.
+- **Gemini doesn't see uncommitted edits:** Worktrees start from a commit (`HEAD` by default); commit or stash first.
+- **Command blocked by policy:** Inspect `denied` events in `agent_wait`/`agent_status`; if trusted, copy `agent.allow_commands` from `gemini-bridge config` into your user config and append it.
+- **"serve command refused":** Add your dev server command to `agent.allow_serve_commands` in your user config.
+- **"another program already answers at …":** Stop whatever is already listening on that port, or pick another port so Gemini tests its own worktree changes.
+- **Chrome not found:** Install Chrome/Chromium or set `agent.browser_executable`. `ui-test` fails fast without a browser.
+- **Missing `node_modules` in the worktree:** Install dependencies in your main checkout first so `link_dirs` can link them.
 
 </details>
 
 ---
 
-## Troubleshooting
+## Documentation & Contributing
 
-- **Claude doesn't see the tools:** Fully restart Claude Code, then run `claude mcp get gemini-bridge` (should say `Connected`).
-- **Claude says `agent_wait` timed out:** Raise `MCP_TOOL_TIMEOUT` above `wait_cap_s` (e.g. `300000` ms) and restart Claude Code.
-- **"agent sessions need a git repository":** Initialize git (`git init`) and make at least one commit.
-- **Gemini doesn't see my latest changes:** Worktrees start from a commit (`HEAD` by default). Commit or stash first.
-- **A command Gemini needed was blocked:** Check the `denied` events from `agent_wait` / `agent_status`. If you trust the command, copy `agent.allow_commands` from `gemini-bridge config` into your user config and add it.
-- **"serve command refused":** Add your dev-server command to `agent.allow_serve_commands` (copy the default list from `gemini-bridge config` first).
-- **"another program already answers at ...":** Stop the server already using that port, or use another port. Otherwise Gemini would test that app instead of its own changes.
-- **Chrome not found:** Install Chrome/Chromium or set `agent.browser_executable` in your user config. `ui-test` sessions fail right away without it.
-- **Missing dependencies in the worktree:** Install dependencies in your main project first; directories listed in `agent.link_dirs` (default `node_modules`) are linked into each worktree.
-
----
-
-## More docs
-
-- **[SECURITY.md](SECURITY.md)**: exact guarantees and non-guarantees.
-- **[docs/architecture.md](docs/architecture.md)**: component architecture and data flow.
-- **[docs/agy-notes.md](docs/agy-notes.md)**: notes on `agy acp`, hooks, sandbox, and browser behavior.
-
----
-
-## For contributors
+- [SECURITY.md](SECURITY.md) — full threat model, guarantees, and non-guarantees
+- [docs/architecture.md](docs/architecture.md) — component architecture, worker lifecycle, and data flow
+- [docs/agy-notes.md](docs/agy-notes.md) — observed `agy acp`, hook, sandbox, and browser behavior
 
 ```sh
 python -m venv .venv
 .venv/bin/pip install -e .                  # Windows: .venv\Scripts\pip install -e .
-python -m unittest discover -s tests -v     # offline tests (uses tests/fake_acp.py, no Gemini calls)
+python -m unittest discover -s tests -v     # offline test suite (uses tests/fake_acp.py)
 python tests/live_check.py                  # live MCP end-to-end check against real agy
 python scripts/probe_acp.py --hook --chrome # re-probe agy ACP, hooks, and browser
 ```
